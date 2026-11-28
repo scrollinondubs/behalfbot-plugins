@@ -152,7 +152,21 @@ rmapi -ni mkdir <folder>          # each missing level; an existing folder is fi
 rmapi -ni put <file> <folder>
 ```
 
-and posts `{"ok": true, "doc_path": "/Safari/Safari reading 2026-10-25"}`
+A packet may also carry `tablet.rename_to`, the name the audience's folder
+should have now (the founder renamed the audience). The runner renames the
+folder first, so one audience keeps one folder:
+
+```
+rmapi -ni stat <rename_to>        # taken already: upload into <folder> as it is
+rmapi -ni stat <folder>           # gone: upload into <rename_to>
+rmapi -ni mv <folder> <rename_to> # otherwise, then upload into <rename_to>
+```
+
+The Hub reads which folder it used from `doc_path` and moves the paths of the
+documents already in the old folder along. A runner without this ignores
+`rename_to` and uploads into `folder`, which is still the audience's folder.
+
+It posts `{"ok": true, "doc_path": "/Safari/Safari reading 2026-10-25"}`
 (the folder plus the document name rmapi gives it: the file name without its
 extension), or `{"error": "..."}` with one of `rmapi not found`,
 `rmapi not paired`, `upload failed: ...` or `download failed: ...`. The Hub

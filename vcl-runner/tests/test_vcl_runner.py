@@ -128,6 +128,12 @@ FAKE_RMAPI = textwrap.dedent("""\
         sys.exit(1)
     if mode == "folder-exists" and args[1] == "mkdir":
         print("entry already exists")
+    if args[1] == "stat" and "FAKE_RMAPI_EXISTING" in os.environ:
+        if args[2] not in json.loads(os.environ["FAKE_RMAPI_EXISTING"]):
+            sys.stderr.write("ERROR: 2026/10/25 13:06:35 main.go:86: Error:  file doesn't exist\\n")
+            sys.exit(1)
+        print(json.dumps({"ID": "f01d", "Name": os.path.basename(args[2]), "Type": "CollectionType"}))
+        sys.exit(0)
     if args[1] == "stat":
         if mode == "no-doc":
             sys.stderr.write("ERROR: 2026/10/25 13:06:35 main.go:95: Error:  file doesn't exist\\n")
@@ -165,9 +171,12 @@ def packet(job_id: str, prompts: list[str], *, model: str | None = None, kind: s
 
 
 def tablet_packet(job_id: str, file_url: str, *, folder: str = "/Safari",
-                  filename: str = "Safari reading 2026-10-25.pdf", lease_minutes: float = 20) -> dict:
-    return {"id": job_id, "kind": "tablet_send", "lease_expires_at": lease(lease_minutes),
-            "tablet": {"target": "remarkable", "file_url": file_url, "filename": filename, "folder": folder}}
+                  filename: str = "Safari reading 2026-10-25.pdf", lease_minutes: float = 20,
+                  rename_to: str | None = None) -> dict:
+    tablet = {"target": "remarkable", "file_url": file_url, "filename": filename, "folder": folder}
+    if rename_to is not None:
+        tablet["rename_to"] = rename_to
+    return {"id": job_id, "kind": "tablet_send", "lease_expires_at": lease(lease_minutes), "tablet": tablet}
 
 
 DOC_PATH = "/Safari/Safari reading 2026-10-25 1342"
@@ -315,6 +324,51 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(fake.results()[0]["body"], {"ok": True, "doc_path": "/Safari/Safari reading 2026-10-25"},
                          "a relative file_url resolves on the Hub")
         self.assertEqual([c["argv"][1] for c in self.rmapi_calls()], ["mkdir", "put"])
+
+    def _rename_send(self, existing: list[str], rename_to: str = "/FounderOS/V/Non-technical founders",
+                     folder: str = "/FounderOS/V/Non-technical [would-be]"):
+        with FakeHub(key=KEY, files={FILE_PATH: PDF}) as fake:
+            fake.jobs.append(tablet_packet("tab-mv", FILE_PATH, folder=folder, rename_to=rename_to,
+                                           filename="Week 3.pdf"))
+            self.run_gate(fake, FAKE_RMAPI_EXISTING=json.dumps(existing))
+        return fake.results()[0]["body"], [c["argv"][1:] for c in self.rmapi_calls()]
+
+    def test_tablet_send_renames_the_audience_folder_before_the_upload(self):
+        body, calls = self._rename_send(["/FounderOS/V/Non-technical [would-be]"])
+        self.assertEqual(body, {"ok": True, "doc_path": "/FounderOS/V/Non-technical founders/Week 3"})
+        self.assertIn(["mv", "/FounderOS/V/Non-technical \\[would-be\\]", "/FounderOS/V/Non-technical founders"],
+                      calls, "the source is escaped: rmapi reads it as a glob")
+        self.assertEqual(calls[-1][0], "put")
+        self.assertEqual(calls[-1][2], "/FounderOS/V/Non-technical founders")
+
+    def test_tablet_send_keeps_the_old_folder_when_the_new_name_is_taken(self):
+        body, calls = self._rename_send(["/FounderOS/V/Non-technical [would-be]",
+                                         "/FounderOS/V/Non-technical founders"])
+        self.assertEqual(body, {"ok": True, "doc_path": "/FounderOS/V/Non-technical [would-be]/Week 3"})
+        self.assertNotIn("mv", [c[0] for c in calls])
+
+    def test_tablet_send_goes_to_the_new_name_when_the_old_folder_is_gone(self):
+        body, calls = self._rename_send(["/FounderOS/V/Non-technical founders"])
+        self.assertEqual(body, {"ok": True, "doc_path": "/FounderOS/V/Non-technical founders/Week 3"})
+        self.assertNotIn("mv", [c[0] for c in calls])
+        body, calls = self._rename_send([])
+        self.assertEqual(body, {"ok": True, "doc_path": "/FounderOS/V/Non-technical founders/Week 3"})
+        self.assertNotIn("mv", [c[0] for c in calls])
+
+    def test_tablet_send_rename_to_with_dots_is_a_malformed_packet(self):
+        with FakeHub(key=KEY, files={FILE_PATH: PDF}) as fake:
+            fake.jobs.append(tablet_packet("tab-bad", FILE_PATH, rename_to="/FounderOS/../x"))
+            self.run_gate(fake)
+        self.assertEqual(self.rmapi_calls(), [])
+        self.assertIn("rename_to", json.dumps(fake.results()))
+
+    def test_tablet_send_rename_into_its_own_child_is_a_malformed_packet(self):
+        with FakeHub(key=KEY, files={FILE_PATH: PDF}) as fake:
+            fake.jobs.append(tablet_packet("tab-child", FILE_PATH, folder="/FounderOS/V",
+                                           rename_to="/FounderOS/V/Audience"))
+            self.run_gate(fake)
+        self.assertEqual(self.rmapi_calls(), [])
+        self.assertIn("inside tablet.folder", json.dumps(fake.results()))
 
     def test_tablet_send_without_rmapi(self):
         with FakeHub(key=KEY, files={FILE_PATH: PDF}) as fake:

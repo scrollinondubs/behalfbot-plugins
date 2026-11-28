@@ -538,6 +538,12 @@ def _tablet_problem(packet: dict) -> str | None:
         return "tablet.filename must be a .pdf or .epub name"
     if ".." in tablet["folder"].split("/"):
         return "tablet.folder must not contain .."
+    rename_to = tablet.get("rename_to")
+    if rename_to is not None and (not isinstance(rename_to, str) or not rename_to.startswith("/")
+                                  or ".." in rename_to.split("/") or not rename_to.strip("/")):
+        return "tablet.rename_to must be an absolute folder path without .."
+    if rename_to is not None and rename_to.rstrip("/").startswith(tablet["folder"].rstrip("/") + "/"):
+        return "tablet.rename_to must not be inside tablet.folder"
     return None
 
 
@@ -551,6 +557,16 @@ def _folder_chain(folder: str) -> list[str]:
 def _rmapi_detail(text: str) -> str:
     lines = [RMAPI_LOG_PREFIX.sub("", line).strip() for line in (text or "").splitlines()]
     return _short(" ".join(line for line in lines if line))
+
+
+# rmapi reads the source of mv as a glob pattern (stat and the destination are literal).
+# What rmapi stat says when nothing is at the path.
+DOC_MISSING = re.compile(r"doesn't exist|does not exist", re.I)
+_GLOB = re.compile(r"([\\*?\[\]])")
+
+
+def _literal(path: str) -> str:
+    return _GLOB.sub(r"\\\1", path)
 
 
 def run_rmapi(rmapi_bin: str, args: list[str], timeout: float, *, cwd: str | None = None,
@@ -575,6 +591,37 @@ def run_rmapi(rmapi_bin: str, args: list[str], timeout: float, *, cwd: str | Non
     raise TabletFailed(f"{failure}: {args[0]}: {detail}")
 
 
+def _exists(rmapi_bin: str, path: str, timeout: float) -> bool:
+    try:
+        run_rmapi(rmapi_bin, ["stat", path], timeout)
+    except TabletFailed as exc:
+        if DOC_MISSING.search(str(exc)):
+            return False
+        raise
+    return True
+
+
+def _send_folder(rmapi_bin: str, tablet: dict, timeout: float) -> str:
+    """The folder to upload into. With rename_to (the Hub renamed the
+    audience), the old folder is renamed first, so one audience keeps one
+    folder: when rename_to is taken already the file goes in the old folder,
+    and when the old one is gone it goes in rename_to. The Hub reads which
+    from doc_path."""
+    folder = tablet["folder"]
+    rename_to = tablet.get("rename_to")
+    if not rename_to or rename_to.rstrip("/") == folder.rstrip("/"):
+        return folder
+    if _exists(rmapi_bin, rename_to, timeout):
+        return rename_to if not _exists(rmapi_bin, folder, timeout) else folder
+    if not _exists(rmapi_bin, folder, timeout):
+        return rename_to
+    for parent in _folder_chain(posixpath.dirname(rename_to.rstrip("/"))):
+        run_rmapi(rmapi_bin, ["mkdir", parent], timeout)
+    run_rmapi(rmapi_bin, ["mv", _literal(folder), rename_to], timeout)
+    log(f"tablet folder renamed: {folder} -> {rename_to}")
+    return rename_to
+
+
 def run_tablet(client: HubClient, packet: dict, *, rmapi_bin: str,
                clock: Callable[[], float]) -> tuple[dict, bool]:
     """Download the file the Hub built and put it on the reMarkable. Returns
@@ -589,16 +636,17 @@ def run_tablet(client: HubClient, packet: dict, *, rmapi_bin: str,
             return {"error": "lease deadline reached before upload"}, True
         timeout = min(timeout, left)
     name = posixpath.basename(tablet["filename"].replace("\\", "/")).strip()
-    folders = _folder_chain(tablet["folder"])
     try:
         data = client.download(tablet["file_url"])
         with tempfile.TemporaryDirectory(prefix="vcl-runner-tablet-") as tmp:
             path = os.path.join(tmp, name)
             with open(path, "wb") as fh:
                 fh.write(data)
+            folder = _send_folder(rmapi_bin, tablet, timeout)
+            folders = _folder_chain(folder)
             # mkdir on a folder that exists prints "entry already exists" and exits 0.
-            for folder in folders:
-                run_rmapi(rmapi_bin, ["mkdir", folder], timeout)
+            for each in folders:
+                run_rmapi(rmapi_bin, ["mkdir", each], timeout)
             target = folders[-1] if folders else "/"
             run_rmapi(rmapi_bin, ["put", path, target], timeout)
     except TabletFailed as exc:
