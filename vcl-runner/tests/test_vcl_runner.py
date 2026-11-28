@@ -362,6 +362,14 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.rmapi_calls(), [])
         self.assertIn("rename_to", json.dumps(fake.results()))
 
+    def test_tablet_send_rename_into_its_own_child_is_a_malformed_packet(self):
+        with FakeHub(key=KEY, files={FILE_PATH: PDF}) as fake:
+            fake.jobs.append(tablet_packet("tab-child", FILE_PATH, folder="/FounderOS/V",
+                                           rename_to="/FounderOS/V/Audience"))
+            self.run_gate(fake)
+        self.assertEqual(self.rmapi_calls(), [])
+        self.assertIn("inside tablet.folder", json.dumps(fake.results()))
+
     def test_tablet_send_without_rmapi(self):
         with FakeHub(key=KEY, files={FILE_PATH: PDF}) as fake:
             fake.jobs.append(tablet_packet("tab-3", fake.url + FILE_PATH))

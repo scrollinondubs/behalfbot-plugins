@@ -542,6 +542,8 @@ def _tablet_problem(packet: dict) -> str | None:
     if rename_to is not None and (not isinstance(rename_to, str) or not rename_to.startswith("/")
                                   or ".." in rename_to.split("/") or not rename_to.strip("/")):
         return "tablet.rename_to must be an absolute folder path without .."
+    if rename_to is not None and rename_to.rstrip("/").startswith(tablet["folder"].rstrip("/") + "/"):
+        return "tablet.rename_to must not be inside tablet.folder"
     return None
 
 
