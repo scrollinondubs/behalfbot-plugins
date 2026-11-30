@@ -1,0 +1,11 @@
+{
+  "name": "bizdev-default",
+  "steps": [
+    { "day": 0,  "kind": "email",  "intent": "first touch from the brief" },
+    { "day": 3,  "kind": "manual", "intent": "a LinkedIn note from the principal, by hand" },
+    { "day": 7,  "kind": "email",  "intent": "reply in thread, one new fact" },
+    { "day": 14, "kind": "email",  "intent": "close the loop, no pressure" }
+  ],
+  "quiet_days_after_last": 7,
+  "after_last": "paused"
+}
