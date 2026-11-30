@@ -34,7 +34,9 @@ all: the principal writes those.
    `sdr enrich <member> find_email --full-name "..."`, then
    `sdr enrich <member> verify_email --email ...`. It refuses before research
    has run, when the gap is not real, or over the provider's monthly cap.
-   Record what it found as a `person` fact with `email_status`.
+   Record what it found as a `person` fact with `email_status`. A new address
+   reaches the target only through the CRM: add the contact on the CRM tab and
+   pick it on the target's row. `sdr` never writes an address it found.
 5. **Draft**, from a session that has not read outside text:
    `sdr draft <member> --subject "..." --body body.txt`. The gate checks the
    rails (halt flag, do-not-contact list, caps, window, owner, recipient) and

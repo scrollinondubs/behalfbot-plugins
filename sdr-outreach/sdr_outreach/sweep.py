@@ -75,6 +75,34 @@ def replies(mailbox, target: dict, sent: list[dict]) -> list:
     return out
 
 
+def find_sent(mailbox, touch: dict):
+    """The message the principal sent for this touch, or None. First the thread
+    the draft was made in; then, because Gmail can give a draft that was edited
+    and saved a new id and thread, any sent thread to the same address since
+    the draft was made."""
+    made = _ms(touch["created_at"]) - 60_000
+
+    def sent_in(messages):
+        hits = [m for m in messages if "SENT" in m.label_ids and m.internal_ms >= made]
+        return min(hits, key=lambda x: x.internal_ms) if hits else None
+
+    if touch.get("thread_id"):
+        m = sent_in(mailbox.thread(touch["thread_id"]))
+        if m:
+            return m
+    if not touch.get("to_address"):
+        return None
+    after = (touch["created_at"] - timedelta(days=1)).strftime("%Y/%m/%d")
+    found = [sent_in(mailbox.thread(tid)) for tid in mailbox.search_threads(f"in:sent to:{touch['to_address']} after:{after}")]
+    found = [m for m in found if m]
+    return min(found, key=lambda x: x.internal_ms) if found else None
+
+
+def still_drafting(mailbox, touch: dict) -> bool:
+    """A draft to the same address is still in Gmail (an edit gave it a new id)."""
+    return bool(touch.get("to_address")) and bool(mailbox.search_threads(f"in:drafts to:{touch['to_address']}"))
+
+
 def _first_sent(store, member_id: int) -> datetime | None:
     first = [t for t in store.touches(member_id) if t["kind"] == "email" and t["step"] == 0 and t["state"] == "sent"]
     return first[0]["sent_at"] if first else None
@@ -102,18 +130,22 @@ def sweep(store, mailbox, cfg: Config, now: datetime | None = None, home=None, s
         out["halted"] = True
         return out
 
+    # Due email steps are listed only inside the drafting window, so the model
+    # is not started just to be held. Sends and replies are tracked every run.
+    window_open = bool(cfg.window and cfg.window.open_at(now))
     for target in store.targets(stages=("drafted", "sent", "replied")):
         label = target.get("org_name") or target.get("contact_name") or f"target {target['member_id']}"
         try:
             seq = load_sequence(target.get("sequence") or cfg.sequence, sequences_dir)
-            _one(store, mailbox, seq, target, label, today, out)
+            _one(store, mailbox, seq, target, label, today, out, window_open)
         except Exception as e:  # noqa: BLE001 - one bad target never stops the sweep
             out["errors"].append({"member_id": target["member_id"], "target": label, "error": type(e).__name__})
     out["count"] = len(out["due"]) + len(out["manual"]) + len(out["replies"]) + len(out["errors"])
     return out
 
 
-def _one(store, mailbox, seq: Sequence, target: dict, label: str, today: date, out: dict) -> None:
+def _one(store, mailbox, seq: Sequence, target: dict, label: str, today: date, out: dict,
+         window_open: bool = True) -> None:
     mid = target["member_id"]
     touches = store.touches(mid)
     sent = [t for t in touches if t["kind"] == "email" and t["state"] == "sent"]
@@ -139,12 +171,12 @@ def _one(store, mailbox, seq: Sequence, target: dict, label: str, today: date, o
         touch = waiting[-1]
         if touch.get("draft_id") and mailbox.draft_exists(touch["draft_id"]):
             return
-        made = _ms(touch["created_at"]) - 60_000
-        out_msg = [m for m in mailbox.thread(touch["thread_id"])
-                   if "SENT" in m.label_ids and m.internal_ms >= made] if touch.get("thread_id") else []
-        if out_msg:
-            m = min(out_msg, key=lambda x: x.internal_ms)
-            store.update_touch(touch["id"], state="sent", sent_at=_from_ms(m.internal_ms), rfc822_id=m.rfc822_id)
+        m = find_sent(mailbox, touch)
+        if m is None and still_drafting(mailbox, touch):
+            return
+        if m is not None:
+            store.update_touch(touch["id"], state="sent", sent_at=_from_ms(m.internal_ms), rfc822_id=m.rfc822_id,
+                               thread_id=m.thread_id or touch.get("thread_id"))
             next_step, next_on = schedule_after(store, target, seq, touch["step"], today)
             store.set_stage(mid, machine.move(stage, "sent"), next_step, next_on)
             out["sent"] += 1
@@ -171,7 +203,8 @@ def _one(store, mailbox, seq: Sequence, target: dict, label: str, today: date, o
             store.set_stage(mid, "sent", next_step, next_on)
             out["manual"].append({"member_id": mid, "target": label, "step": step.index + 1, "intent": step.intent})
             return
-        out["due"].append({"member_id": mid, "target": label, "step": step.index + 1, "intent": step.intent})
+        if window_open:
+            out["due"].append({"member_id": mid, "target": label, "step": step.index + 1, "intent": step.intent})
         return
 
     if stage == "replied":

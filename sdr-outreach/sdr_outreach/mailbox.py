@@ -153,9 +153,16 @@ class Mailbox:
     # reading
 
     def thread(self, thread_id: str) -> list[Message]:
-        got = self._request("GET", f"threads/{thread_id}", {
-            "format": "metadata", "metadataHeaders": ["From", "Message-ID", "Auto-Submitted", "X-Autoreply",
-                                                      "Precedence"]})
+        """The thread's messages, or [] when Gmail no longer has it (a draft-only
+        thread disappears when its draft is deleted, or re-saved under a new id)."""
+        try:
+            got = self._request("GET", f"threads/{thread_id}", {
+                "format": "metadata", "metadataHeaders": ["From", "Message-ID", "Auto-Submitted", "X-Autoreply",
+                                                          "Precedence"]})
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return []
+            raise
         return [_message(m) for m in got.get("messages") or []]
 
     def search_threads(self, query: str, limit: int = 10) -> list[str]:

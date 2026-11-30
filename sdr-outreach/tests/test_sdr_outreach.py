@@ -242,6 +242,30 @@ class Clock(Base):
         out = sweep(self.store, self.mail, self.cfg, now=datetime(2026, 12, 22, 10, tzinfo=timezone.utc), home=self.home)
         self.assertEqual(self.store.target(mid2)["stage"], "paused")
 
+    def test_a_draft_edited_in_gmail_is_still_tracked(self) -> None:
+        mid = self.target()
+        r = self.draft(mid)
+        self.mail.edit_draft(r.draft_id)
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(hours=1), home=self.home)
+        self.assertEqual(self.store.target(mid)["stage"], "drafted")
+        self.mail.searches.pop("in:drafts to:ana@example.org")
+        new_tid = self.mail.send_after_edit(r.draft_id + "-edited", TUE + timedelta(hours=2))
+        out = sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(hours=3), home=self.home)
+        self.assertEqual((out["sent"], self.store.target(mid)["stage"]), (1, "sent"))
+        self.assertEqual(self.store.touches(mid)[0]["thread_id"], new_tid)
+        self.mail.receive(new_tid, "ana@example.org", TUE + timedelta(days=1))
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(days=1, hours=1), home=self.home)
+        self.assertEqual(self.store.target(mid)["stage"], "replied")
+
+    def test_due_steps_wait_for_the_window(self) -> None:
+        mid = self.target()
+        self.sent_first_touch(mid)
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(days=3), home=self.home)
+        saturday = datetime(2026, 12, 12, 10, tzinfo=timezone.utc)
+        self.assertEqual(sweep(self.store, self.mail, self.cfg, now=saturday, home=self.home)["due"], [])
+        monday = datetime(2026, 12, 14, 10, tzinfo=timezone.utc)
+        self.assertEqual(len(sweep(self.store, self.mail, self.cfg, now=monday, home=self.home)["due"]), 1)
+
     def test_halt_stops_the_sweep_before_any_read_or_write(self) -> None:
         mid = self.target()
         self.sent_first_touch(mid)
@@ -466,6 +490,18 @@ class DraftPath(Base):
             self.assertTrue(any("read outside text" in p for p in r.problems))
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sess-2"}):
             self.assertEqual(self.draft(mid).status, "drafted")
+
+    def test_a_thread_gmail_no_longer_has_reads_as_empty(self) -> None:
+        import urllib.error
+
+        def http(method, url, body, token):
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        self.assertEqual(mailbox.Mailbox(token=lambda: "tok", http=http).thread("gone"), [])
+
+        def http500(method, url, body, token):
+            raise urllib.error.HTTPError(url, 500, "boom", {}, None)
+        with self.assertRaises(urllib.error.HTTPError):
+            mailbox.Mailbox(token=lambda: "tok", http=http500).thread("t")
 
     def test_mailbox_has_no_send_and_refuses_anything_off_the_allowlist(self) -> None:
         self.assertFalse([n for n in dir(mailbox.Mailbox) if "send" in n.lower()])
@@ -709,6 +745,28 @@ class Inbound(Base):
         got = research.clean_facts([{"kind": "fact", "text": "Hosts monthly meetups", "source": "web:https://example.org/"},
                                     {"kind": "unknown", "text": "Budget owner"}])
         self.assertEqual([f.get("taint") for f in got], ["web", None])
+
+    def test_a_source_that_failed_does_not_count_as_checked(self) -> None:
+        mid = self.target()
+
+        def broken_notes(q):
+            raise RuntimeError("backend down")
+
+        def not_configured(q):
+            raise FileNotFoundError("chassis.config.yaml")
+        boom = mock.Mock(side_effect=RuntimeError("gmail down"))
+        with mock.patch.object(self.mail, "search_threads", boom):
+            out = research.research(self.store, self.mail, mid, web=True, search_notes=broken_notes,
+                                    fetch_home=lambda d: (_ for _ in ()).throw(OSError("dns")), home=self.home)
+        self.assertEqual(out["sources_checked"], ["crm"])
+        self.store.mark_checked(mid, [])
+        out = research.research(self.store, self.mail, mid, web=False, search_notes=not_configured, home=self.home)
+        self.assertEqual(out["sources_checked"], ["crm", "second_brain", "mailbox"])
+        self.assertEqual(out["second_brain"], {"not_configured": True})
+        self.store.mark_checked(mid, [])
+        self.store.members[mid]["contact_id"] = None
+        with self.assertRaises(enrich.EnrichRefused):
+            enrich.run(self.store, self.cfg, "find_people", mid, now=TUE, home=self.home, available=[])
 
     def test_research_marks_sources_and_web_taints(self) -> None:
         mid = self.target()

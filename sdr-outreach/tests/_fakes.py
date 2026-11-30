@@ -314,6 +314,22 @@ class FakeMailbox:
         self.threads[d["thread_id"]].append(Message(f"s-{draft_id}", d["thread_id"], ("SENT",), "jax@assistant.example",
                                                     int(at.timestamp() * 1000), rfc822, False))
 
+    def send_after_edit(self, draft_id, at: datetime, rfc822="<sent-edited@example>"):
+        """Gmail re-saved the edited draft under a new id and thread, then it was sent."""
+        d = self.drafts.pop(draft_id)
+        self.threads.pop(d["thread_id"], None)
+        tid = f"t-edited-{draft_id}"
+        self.threads[tid] = [Message(f"s-{draft_id}", tid, ("SENT",), "jax@assistant.example",
+                                     int(at.timestamp() * 1000), rfc822, False)]
+        self.searches[f"in:sent to:{d['to']}"] = [tid]
+        return tid
+
+    def edit_draft(self, draft_id):
+        """Gmail gave the edited draft a new id; it is still a draft."""
+        d = self.drafts.pop(draft_id)
+        self.drafts[draft_id + "-edited"] = d
+        self.searches[f"in:drafts to:{d['to']}"] = [d["thread_id"]]
+
     def receive(self, thread_id, sender, at: datetime, mid=None, auto=False, text=""):
         mid = mid or f"in{next(self.n)}"
         self.threads.setdefault(thread_id, []).append(

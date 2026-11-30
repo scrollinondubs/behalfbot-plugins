@@ -108,6 +108,18 @@ def cmd_research(ctx, a) -> int:
     return 0
 
 
+def fenced_brief(brief: dict | None) -> dict | None:
+    """Facts that came from the web or a paid lookup are outside text: shown fenced."""
+    if not brief:
+        return brief
+    facts = []
+    for f in brief.get("facts") or []:
+        if f.get("taint") == "web":
+            f = {**f, "text": triage.fence(f.get("text", ""), f"fact from {f.get('source', 'the web')}")}
+        facts.append(f)
+    return {**brief, "facts": facts}
+
+
 def cmd_brief(ctx, a) -> int:
     if not a.facts:
         target = ctx.store.target(a.member)
@@ -116,7 +128,7 @@ def cmd_brief(ctx, a) -> int:
             return 1
         print(_json({"target": {k: target.get(k) for k in ("member_id", "stage", "org_name", "org_domain",
                                                             "contact_name", "contact_email", "owner")},
-                     "brief": ctx.store.brief(a.member),
+                     "brief": fenced_brief(ctx.store.brief(a.member)),
                      "touches": [{k: t.get(k) for k in ("step", "kind", "state", "sent_at")}
                                  for t in ctx.store.touches(a.member)]}))
         return 0

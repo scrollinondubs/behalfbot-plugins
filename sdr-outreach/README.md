@@ -41,7 +41,7 @@ consent) is a separate, later spec; `mode` accepts only `b2b`.
    heading, and render `scheduled-tasks/sdr-sweep-prompt.md.template` like any
    other plugin prompt:
    ```yaml
-   schedule: weekdays 09:30
+   schedule: daily 09:30 Europe/Lisbon
    gather: ${SDR_SWEEP_GATHER_SCRIPT}
    condition: threshold count > 0
    prompt: <plugin dir>/scheduled-tasks/sdr-sweep-prompt.md
@@ -50,10 +50,14 @@ consent) is a separate, later spec; `mode` accepts only `b2b`.
    criticality: normal
    max_fires_per_day: 1
    ```
-   The gate does the clock work itself with no model. The prompt runs only
-   when something needs writing or triage.
+   The gate does the clock work itself with no model, every day. Due email
+   steps are listed only inside the drafting window, so on other days the
+   prompt runs only for a reply or a due manual step.
 6. Optional: add `sdr owed` to the morning briefing's gather for the
    "reply owed" section.
+7. Running `sdr` on the host (not in the container): set `CHASSIS_DIR` to the
+   chassis checkout (for the second brain) and `SDR_GMAIL_MONITOR` to its
+   `chassis/scripts/gmail-monitor-mcp.py`. In the container both are found.
 
 ## Using it
 

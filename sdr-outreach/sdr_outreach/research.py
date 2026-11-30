@@ -6,7 +6,10 @@ research() reads, in order, and records which sources it ran:
   mailbox       how many earlier threads exist with the org's domain (counts only)
   web           the org's own home page, fenced; only with web=True
 
-Paid enrichment (enrich/) refuses until all four have run for the target.
+A source counts as checked only when it was read. A second brain that is not
+configured on this install counts (there is nothing to read); one that is
+configured but failed does not, nor does a mailbox or web read that failed.
+Paid enrichment (enrich/) refuses until all four count for the target.
 Web text is outside text: it is printed fenced and marks the session tainted,
 so that session can write the brief but not a draft.
 
@@ -41,10 +44,20 @@ class BriefError(ValueError):
     pass
 
 
+def chassis_root() -> str:
+    """The directory holding the chassis/ package: CHASSIS_DIR, else the first
+    of CUSTOMER_HOME, CHASSIS_HOME, /app/customer, /app that has it."""
+    candidates = [os.environ.get(v) for v in ("CHASSIS_DIR", "CUSTOMER_HOME", "CHASSIS_HOME")]
+    for c in [*candidates, "/app/customer", "/app"]:
+        if c and (pathlib.Path(c) / "chassis" / "second_brain" / "factory.py").is_file():
+            return c
+    raise RuntimeError("chassis checkout not found; set CHASSIS_DIR")
+
+
 def _second_brain_search(query: str, limit: int = 5) -> list[dict]:
-    chassis_root = os.environ.get("CHASSIS_DIR") or os.environ.get("CHASSIS_HOME") or "/app"
-    if chassis_root not in sys.path:
-        sys.path.append(chassis_root)
+    root = chassis_root()
+    if root not in sys.path:
+        sys.path.append(root)
     factory = importlib.import_module("chassis.second_brain.factory")
     hits = factory.get_adapter().notes.search(query, limit=limit)
     return [{"title": h.title, "snippet": h.snippet[:300], "source": f"second_brain:{h.id}"} for h in hits]
@@ -79,29 +92,35 @@ def research(store, mailbox, member_id: int, web: bool = False, search_notes=_se
 
     try:
         out["second_brain"] = search_notes(org or target.get("contact_name") or "") if (org or target.get("contact_name")) else []
-    except Exception as e:  # noqa: BLE001 - recorded; a missing backend is not a reason to pay instead
+        checked.append("second_brain")
+    except FileNotFoundError:  # no chassis.config.yaml: this install has no second brain
+        out["second_brain"] = {"not_configured": True}
+        checked.append("second_brain")
+    except Exception as e:  # noqa: BLE001 - recorded, and not counted as checked
         out["second_brain"] = {"error": type(e).__name__}
-    checked.append("second_brain")
 
-    if domain:
+    who = f"@{domain}" if domain else (target.get("contact_email") or "")
+    if who:
         try:
-            out["mailbox"] = {"threads_with_domain": len(mailbox.search_threads(f"from:@{domain} OR to:@{domain}", 50))}
-        except Exception as e:  # noqa: BLE001
+            out["mailbox"] = {"threads": len(mailbox.search_threads(f"from:{who} OR to:{who}", 50))}
+            checked.append("mailbox")
+        except Exception as e:  # noqa: BLE001 - recorded, and not counted as checked
             out["mailbox"] = {"error": type(e).__name__}
     else:
-        out["mailbox"] = {"skipped": "the org has no domain"}
-    checked.append("mailbox")
+        out["mailbox"] = {"skipped": "no domain and no contact address to search for"}
+        checked.append("mailbox")
 
     if web:
         if domain:
             taint.mark("web", home)
             try:
                 out["web"] = fence(fetch_home(domain), f"web page https://{domain}/")
+                checked.append("web")
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
                 out["web"] = {"error": type(e).__name__}
         else:
             out["web"] = {"skipped": "the org has no domain"}
-        checked.append("web")
+            checked.append("web")
 
     store.mark_checked(member_id, checked)
     out["sources_checked"] = checked
