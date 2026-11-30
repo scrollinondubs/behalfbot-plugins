@@ -1,0 +1,25 @@
+{
+  "enabled": false,
+  "mode": "b2b",
+  "signature": "Alex\nSam's assistant",
+  "from_name": "Alex - Sam's assistant",
+  "principal_name": "Sam",
+  "drafter_owner": "alex",
+  "sequence": "bizdev-default",
+  "allowed_link_domains": ["example.com"],
+  "never_phrases": [],
+  "caps": {
+    "first_touches_per_day": 10,
+    "touches_per_org_per_7_days": 3,
+    "window_days": "Mon-Thu",
+    "window_hours": "09:00-16:00",
+    "window_tz": "Europe/Lisbon"
+  },
+  "enrichment": {
+    "order": ["firecrawl", "exa"],
+    "providers": {
+      "firecrawl": { "enabled": true, "monthly_cap": 3000 },
+      "exa": { "enabled": false, "monthly_cap": 5000 }
+    }
+  }
+}

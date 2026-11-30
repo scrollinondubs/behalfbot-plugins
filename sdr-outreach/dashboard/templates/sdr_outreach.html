@@ -1,0 +1,69 @@
+{% extends "base.html" %}
+{% set active_section = "/sdr" %}
+{% block title %}Outreach{% endblock %}
+
+{% block topbar %}
+<div class="topbar-inner"><h1>Outreach</h1></div>
+{% endblock %}
+
+{% block content %}
+<style>
+  .sdr-rails { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; font-size: 0.92em; }
+  .sdr-rails dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+  .sdr-rails dt { color: var(--muted); }
+  .sdr-on { color: var(--danger); font-weight: 600; }
+  .sdr-sub { color: var(--muted); font-size: 0.85em; }
+  @media (max-width: 768px) { .sdr-table thead { display: none; } .sdr-table td { display: block; border: 0; padding: 2px 8px; } }
+</style>
+{% if error %}<section class="panel"><p class="fail">{{ error }}</p></section>{% endif %}
+{% if status %}
+<section class="panel">
+  <h2>Rails <small>drafts only; the principal sends</small></h2>
+  <dl class="sdr-rails">
+    <dt>Mode</dt><dd>{{ status.mode }} <span class="sdr-sub">(b2c locked, no spec)</span></dd>
+    <dt>Plugin</dt><dd>{{ "on" if status.enabled else "off" }}</dd>
+    <dt>Kill switch</dt><dd>{% if status.halted %}<span class="sdr-on">ON</span>{% else %}off{% endif %} <span class="sdr-sub">scheduled-tasks/halt.json</span></dd>
+    {% if status.suppressed %}<dt>Suppressed</dt><dd>{{ status.suppressed.addresses }} addresses, {{ status.suppressed.domains }} domains</dd>{% endif %}
+    {% if status.first_touches_today is defined %}<dt>Today</dt><dd>{{ status.first_touches_today }} of {{ status.caps.first_touches_per_day }} first touches drafted</dd>{% endif %}
+    <dt>Per org</dt><dd>at most {{ status.caps.touches_per_org_per_7_days }} touches in 7 days</dd>
+    {% if status.window %}<dt>Window</dt><dd>{{ status.window.text }} ({{ "open" if status.window.open_now else "closed" }} now)</dd>{% endif %}
+    {% for name, b in (status.enrichment or {}).items() %}<dt>Enrichment</dt><dd>{{ name }}: {{ b.spent }} of {{ b.cap }} {{ b.unit }} this month{% if not b.enabled %} (off){% endif %}</dd>{% endfor %}
+  </dl>
+</section>
+{% endif %}
+
+{% if owed %}
+<section class="panel">
+  <h2>Reply owed <small>{{ owed|length }}</small></h2>
+  <table class="status-table sdr-table"><tbody>
+  {% for r in owed %}
+    <tr><td><strong>{{ r.org_name or r.contact_name }}</strong></td><td>since {{ r.since.date() if r.since else "" }}</td>
+        <td class="sdr-sub">{{ r.summary or "not triaged yet" }}</td></tr>
+  {% endfor %}
+  </tbody></table>
+</section>
+{% endif %}
+
+{% for p in pipelines %}
+<section class="panel">
+  <h2>{{ p.name }} <small>{{ p.targets|length }} targets · style {{ "ratified" if p.style_ratified else "not ratified" }}</small></h2>
+  <p class="sdr-sub">{% for s in stages %}{{ s }} {{ p.counts[s] }}{% if not loop.last %} · {% endif %}{% endfor %}</p>
+  <table class="status-table sdr-table">
+    <thead><tr><th>Target</th><th>Stage</th><th>Owner</th><th>Next step</th><th>Member id</th></tr></thead>
+    <tbody>
+    {% for t in p.targets %}
+      <tr>
+        <td><strong>{{ t.org_name or t.contact_name }}</strong><div class="sdr-sub">{{ t.contact_name or "no contact yet" }}</div></td>
+        <td>{{ t.stage or "" }}</td>
+        <td>{{ t.owner or "" }}</td>
+        <td>{{ t.next_step or "" }}{% if t.next_step_on %}<div class="sdr-sub">due {{ t.next_step_on }}</div>{% endif %}</td>
+        <td class="sdr-sub">{{ t.member_id }}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</section>
+{% else %}
+{% if not error %}<section class="panel"><p class="muted">No SDR pipelines yet. Seed one with <code>sdr seed --list NAME targets.md --apply</code>.</p></section>{% endif %}
+{% endfor %}
+{% endblock %}

@@ -87,6 +87,12 @@
       "min_chassis_version": "0.2.0"
     },
     {
+      "name": "sdr-outreach",
+      "path": "sdr-outreach",
+      "description": "A lightweight B2B bizdev pipeline on the chassis CRM: a sourced brief per target organisation, every email touch written as a Gmail draft in the assistant's mailbox for the principal to review and send, and a follow-up clock that any reply stops. Rails in code bind every run: the install's halt flag, the CRM do-not-contact list, daily and per-organisation caps, a drafting window, one proof-of-concept draft per pipeline, a claim check against the brief, and a session taint that keeps reply and web text away from drafting. Paid enrichment (Firecrawl, optional Exa) runs only after the free sources, inside a monthly cap per provider. Never sends mail. Needs chassis 004_crm_pipeline.sql.",
+      "min_chassis_version": "0.7.0"
+    },
+    {
       "name": "vcl-runner",
       "path": "vcl-runner",
       "description": "Runs a student's queued Vibecode Lisboa Hub jobs on their own install, through the local `claude -p` on their own Claude plan instead of an API key. A heartbeat claims each job, runs every step with no tools in an empty directory, and posts the raw answers back; the Hub builds the prompts and checks the answers. Ships no course content.",

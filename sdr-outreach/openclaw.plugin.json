@@ -1,0 +1,88 @@
+{
+  "id": "behalfbot-sdr-outreach",
+  "name": "Behalf.bot - SDR outreach",
+  "description": "A lightweight bizdev pipeline on the chassis CRM: a sourced brief per target, every email touch written as a Gmail draft in the assistant's own mailbox for the principal to review and send, and a follow-up clock that any reply stops. Rails bind every run: the install's halt flag, the CRM do-not-contact list, daily and per-organisation caps, a drafting window, one proof-of-concept draft per pipeline before more, and a check that every number and name in a draft comes from the brief. Paid enrichment (Firecrawl, optional Exa) runs only after the free sources, inside a monthly cap per provider. It never sends mail: the mailbox client can create drafts and read threads, nothing else. B2B only; high-volume B2C is a separate, later spec.",
+  "version": "0.1.0",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "_note": "The values live in $CUSTOMER_HOME/config/sdr-outreach.json (or the file SDR_CONFIG names). A missing file means off; an unreadable file or an out-of-range value refuses every draft and every paid call.",
+    "properties": {
+      "enabled": { "type": "boolean", "default": false, "description": "Master switch for drafting, the sweep and enrichment." },
+      "mode": { "type": "string", "enum": ["b2b"], "default": "b2b", "description": "Only b2b ships. b2c (burn domains, inbox rotation, consent) is locked until its own spec." },
+      "signature": { "type": "string", "description": "The exact closing every draft must end with, e.g. \"Jax\\nSean's assistant\". No signature, no drafts." },
+      "from_name": { "type": "string", "description": "Display name on the draft's From line. The address is the mailbox's own." },
+      "principal_name": { "type": "string", "description": "Who reviews and sends. A draft signed with this name alone is refused." },
+      "drafter_owner": { "type": "string", "default": "jax", "description": "Targets owned by anyone else (e.g. the principal, for partner-level prospects) get no draft." },
+      "sequence": { "type": "string", "default": "bizdev-default", "description": "File in sequences/ for new pipelines." },
+      "allowed_link_domains": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Domains a draft may link to, besides the target's own." },
+      "never_phrases": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Phrases that hold any draft containing them." },
+      "caps": {
+        "type": "object",
+        "properties": {
+          "first_touches_per_day": { "type": "integer", "default": 10 },
+          "touches_per_org_per_7_days": { "type": "integer", "default": 3 },
+          "window_days": { "type": "string", "default": "Mon-Thu" },
+          "window_hours": { "type": "string", "default": "09:00-16:00" },
+          "window_tz": { "type": "string", "default": "UTC", "description": "IANA zone the window is read in." }
+        }
+      },
+      "enrichment": {
+        "type": "object",
+        "properties": {
+          "order": { "type": "array", "items": { "type": "string", "enum": ["firecrawl", "exa"] }, "default": ["firecrawl", "exa"] },
+          "providers": {
+            "type": "object",
+            "properties": {
+              "firecrawl": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": true }, "monthly_cap": { "type": "integer", "default": 3000, "description": "Firecrawl credits per calendar month (UTC)." } } },
+              "exa": { "type": "object", "properties": { "enabled": { "type": "boolean", "default": false }, "monthly_cap": { "type": "integer", "default": 5000, "description": "Millidollars per calendar month (5000 = $5)." } } }
+            }
+          }
+        }
+      }
+    },
+    "required": ["enabled"]
+  },
+  "contracts": {
+    "skills": ["sdr-outreach"],
+    "heartbeats": ["sdr-sweep"],
+    "tools": ["sdr"],
+    "hooks": [],
+    "env": {
+      "SDR_SWEEP_GATHER_SCRIPT": "${PLUGIN_DIR}/scripts/gather-sdr-sweep.sh",
+      "SDR_BIN": "${PLUGIN_DIR}/bin/sdr"
+    },
+    "dashboard": {
+      "tab": "Outreach",
+      "prefix": "/sdr",
+      "router": "dashboard/tab.py",
+      "templates": "dashboard/templates"
+    }
+  },
+  "activation": {
+    "onStartup": false,
+    "_note": "Opt-in three times: modules.sdr-outreach.enabled in chassis.config.yaml, enabled: true in config/sdr-outreach.json, and the sdr-sweep heartbeat added to HEARTBEATS.md (block in README.md). Needs chassis 004_crm_pipeline.sql and this plugin's db/migrations/001_sdr.sql, applied with psql (the chassis migrator does not run plugin migrations)."
+  },
+  "dependencies": {
+    "system": [
+      { "name": "python3", "install": "apt-get install python3", "_explanation": "Stdlib only, plus psycopg below." },
+      { "name": "psycopg", "install": "pip install 'psycopg[binary]>=3.2,<4' (already in the BehalfBot image)", "_explanation": "Postgres access to the chassis CRM and the sdr_* tables." }
+    ]
+  },
+  "license": "MIT",
+  "_declares": {
+    "credentials": "GMAIL_MONITOR_CLIENT_ID / _CLIENT_SECRET / _REFRESH_TOKEN through the chassis gmail-monitor-mcp.py get_access_token (the assistant's mailbox; no new grant). FIRECRAWL_API_KEY and, when Exa is turned on, EXA_API_KEY, from the environment only, sent only to their own API. CHASSIS_PG_DSN (or BEHALFBOT_PG_DSN / JAX_PG_DSN). None are logged or written anywhere.",
+    "network_egress": [
+      "gmail.googleapis.com - GET profile, POST drafts, GET drafts/<id>, GET threads, GET threads/<id>, GET messages/<id>. Every other method and path is refused in code (sdr_outreach/mailbox.py ALLOWED). No send.",
+      "api.firecrawl.dev - POST /v2/scrape with an alexandria body (Hunter email-find, email-verify, companies/emails), only from `sdr enrich`, only after research, inside the monthly cap",
+      "api.exa.ai - POST /search, only when enabled and EXA_API_KEY is set, same rules",
+      "https://<target domain>/ - one GET of the target's own home page, only from `sdr research --web`"
+    ],
+    "databases": ["crm_* (chassis 004_crm_pipeline.sql): reads orgs, contacts, lists, suppressions; writes stage, owner and next step on memberships, new orgs, contacts and targets from `sdr seed`, and opt-out suppressions", "sdr_* (db/migrations/001_sdr.sql): briefs, touches, inbound metadata, the enrichment ledger"],
+    "filesystem": [
+      "${CUSTOMER_HOME}/config/sdr-outreach.json - read",
+      "${CUSTOMER_HOME}/scheduled-tasks/halt.json - read",
+      "${CUSTOMER_HOME}/state/sdr-taint/<session>.json - written when a session reads a reply, a web page or enrichment results"
+    ]
+  }
+}

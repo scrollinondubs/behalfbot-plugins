@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""sdr - the SDR outreach CLI. `sdr --help` lists the commands. Drafts only; it never sends."""
+from __future__ import annotations
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from sdr_outreach.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    raise SystemExit(main())
