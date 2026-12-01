@@ -29,7 +29,17 @@ sent (GET agent/tablet-check), one `rmapi ls /` refreshes rmapi's copy of the
 tablet's tree, and the runner posts when each named document last changed and
 whether the student tagged it "read". The Hub queues a tablet_pull for each
 written on since its last pull, marks the notes of a "read" one assimilated,
-and the claim loop below takes the pulls in the same tick. A Hub without the route (404) or with
+and the claim loop below takes the pulls in the same tick.
+
+When the student turned on the PDF import in the Hub, the check also names
+their audience folders (scan_folders, each /FounderOS/<venture>/<audience>).
+The same listing reports every PDF directly in one of those folders that the
+Hub did not send: its document id, path, change time and read tag, nothing
+else. A tablet_import job is a pull of one of them: when the document has
+marks, the runner posts its chapter map (the digest.json a Readwise digest
+embeds, or one chapter for a plain PDF), then the pages of each chapter that
+has marks, cut out of the file, then the marks as a tablet_pull does. A
+document with no marks sends nothing but its version. A Hub without the route (404) or with
 nothing sent costs one request and no rmapi call; a failed check never stops
 the jobs.
 
@@ -97,6 +107,10 @@ TABLET_EXTENSIONS = (".pdf", ".epub")
 MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
 RMAPI_TIMEOUT = 120
 PULL_KIND = "tablet_pull"
+IMPORT_KIND = "tablet_import"
+# The only part of the tablet the import ever looks in: audience folders, two levels below it.
+SCAN_ROOT = "/FounderOS"
+MAX_SCAN_FOLDERS = 200
 # Where rmapi keeps its copy of the tablet's tree; overrides the platform default.
 ENV_TREE_CACHE = "RMAPI_TREE_CACHE"
 MAX_CHECK_DOCS = 500
@@ -273,18 +287,41 @@ class HubClient:
         path = RESULT_PATH.format(id=urllib.parse.quote(job_id, safe=""))
         return self._request("POST", path, body, timeout=_int_env(ENV_RESULT_TIMEOUT, RESULT_TIMEOUT))
 
-    def check_docs(self) -> list[dict] | None:
-        """The documents to look up on the tablet, or None when the Hub has no
-        tablet check (an older Hub answers 404)."""
+    def check_docs(self) -> tuple[list[dict], list[str]] | None:
+        """The documents to look up on the tablet and the folders to look in
+        for PDFs to import, or None when the Hub has no tablet check (an older
+        Hub answers 404). A Hub from before the import names no folders."""
         status, body = self._request("GET", CHECK_PATH)
         if status != 200 or body is None or not isinstance(body.get("docs"), list):
             return None
-        return [d for d in body["docs"][:MAX_CHECK_DOCS]
+        docs = [d for d in body["docs"][:MAX_CHECK_DOCS]
                 if isinstance(d, dict) and isinstance(d.get("send_id"), str) and d["send_id"]
                 and isinstance(d.get("doc_path"), str) and d["doc_path"].startswith("/")]
+        folders = body.get("scan_folders")
+        folders = [f.rstrip("/") for f in folders[:MAX_SCAN_FOLDERS] if _scan_folder_ok(f)] \
+            if isinstance(folders, list) else []
+        return docs, folders
 
-    def post_check(self, docs: list[dict]) -> tuple[int, dict | None]:
-        return self._request("POST", CHECK_PATH, {"docs": docs})
+    def post_check(self, docs: list[dict], found: list[dict] | None = None) -> tuple[int, dict | None]:
+        body = {"docs": docs}
+        if found is not None:
+            body["found"] = found
+        return self._request("POST", CHECK_PATH, body)
+
+    def post_json(self, url: str, body: dict) -> tuple[int, dict | None]:
+        """POST JSON to an upload URL of a tablet job: only on the Hub's own origin."""
+        return self.upload(url, json.dumps(body).encode("utf-8"), "application/json")
+
+
+def _scan_folder_ok(folder) -> bool:
+    """An audience folder the Hub may name: /FounderOS/<venture>/<audience>, no
+    deeper and no shallower, no "..". The runner refuses any other, whatever the
+    Hub says, so the import can never reach the rest of the tablet."""
+    if not isinstance(folder, str):
+        return False
+    parts = folder.rstrip("/").split("/")
+    return (len(parts) == 4 and parts[0] == "" and "/" + parts[1] == SCAN_ROOT
+            and all(p.strip() and p not in (".", "..") for p in parts[2:]))
 
 
 def claude_argv(claude_bin: str, system: str, model: str | None) -> list[str]:
@@ -675,6 +712,14 @@ def _pull_problem(packet: dict) -> str | None:
     known = tablet.get("known_pages")
     if known is not None and not (isinstance(known, dict) and all(isinstance(v, str) for v in known.values())):
         return "tablet.known_pages is not a map of page to hash"
+    if packet.get("kind") == IMPORT_KIND:
+        for name in ("digest_url", "chapters_url"):
+            if not isinstance(tablet.get(name), str) or not tablet[name]:
+                return f"no tablet.{name}"
+        chapters = tablet.get("known_chapters")
+        if chapters is not None and not (isinstance(chapters, list)
+                                         and all(isinstance(c, int) and not isinstance(c, bool) for c in chapters)):
+            return "tablet.known_chapters is not a list of chapter numbers"
     return None
 
 
@@ -704,8 +749,14 @@ def run_pull(client: HubClient, packet: dict, *, rmapi_bin: str,
     downloaded. Otherwise `rmapi get`, then each page with handwriting is
     rendered and posted to pages_url, the PDF first to document_url, except
     pages whose image the Hub already has (known_pages). The highlights go
-    in the result. A page the Hub refuses is reported, not retried."""
+    in the result. A page the Hub refuses is reported, not retried.
+
+    A tablet_import sends no whole file: when the document has marks, its
+    chapter map goes to digest_url and the pages of each chapter with marks
+    to chapters_url (send_chapters) before any page, so each chapter is a
+    Threads item on the Hub before its marks arrive."""
     tablet = packet["tablet"]
+    importing = packet.get("kind") == IMPORT_KIND
     doc_path = tablet["doc_path"]
     known = tablet.get("known_pages") or {}
     timeout = RMAPI_TIMEOUT
@@ -726,10 +777,14 @@ def run_pull(client: HubClient, packet: dict, *, rmapi_bin: str,
         with tempfile.TemporaryDirectory(prefix="vcl-runner-pull-") as tmp:
             run_rmapi(rmapi_bin, ["get", doc_path], timeout, cwd=tmp, failure="pull failed")
             doc = annotations.read_document(annotations.find_download(tmp))
+        if importing and doc.pages:
+            problem = send_chapters(client, tablet, doc)
+            if problem:
+                return {"error": problem}, False
     except TabletFailed as exc:
         return {"error": str(exc)}, False
     except annotations.AnnotationsUnavailable as exc:
-        return {"error": f"pull failed: {exc}"}, False
+        return {"error": f"{'import' if importing else 'pull'} failed: {exc}"}, False
 
     highlights = [{"page": p.page, "inserted": p.inserted, **h}
                   for p in doc.pages for h in p.highlights][:MAX_PULL_HIGHLIGHTS]
@@ -753,7 +808,7 @@ def run_pull(client: HubClient, packet: dict, *, rmapi_bin: str,
         try:
             if not document_sent:
                 document_sent = True
-                if doc.pdf and len(doc.pdf) <= MAX_UPLOAD_BYTES:
+                if not importing and doc.pdf and len(doc.pdf) <= MAX_UPLOAD_BYTES:
                     status, _ = client.upload(tablet["document_url"], doc.pdf, "application/pdf")
                     if status in (404, 409):
                         return {"error": f"the Hub refused the document (HTTP {status})"}, False
@@ -767,6 +822,34 @@ def run_pull(client: HubClient, packet: dict, *, rmapi_bin: str,
         entry["status"] = str((reply or {}).get("status") or "sent")[:40] if status == 200 else f"HTTP {status}"
     body = {"ok": True, "doc_version": version, "highlights": highlights, "pages": pages}
     return body, False
+
+
+def send_chapters(client: HubClient, tablet: dict, doc: annotations.DocumentMarks) -> str | None:
+    """An import with marks: post the chapter map, then each chapter with a
+    mark that the Hub has no Threads item for yet (known_chapters), cut out
+    of the file. A cut over the upload limit goes as an empty body with
+    too_large=1, so its item still comes with no text. Returns the error to
+    post when the Hub refused either, so no mark lands before its chapter."""
+    if not doc.pdf:
+        return "import failed: only PDFs can be imported"
+    name = posixpath.basename(tablet["doc_path"])
+    pages, chapters, digest = annotations.read_chapters(doc.pdf, name)
+    status, _ = client.post_json(tablet["digest_url"], {"pages": pages, "digest": digest,
+                                                       "chapters": chapters})
+    if status != 200:
+        return f"the Hub refused the chapter map (HTTP {status})"
+    known = set(tablet.get("known_chapters") or [])
+    marked = {p.page for p in doc.pages}
+    for i, c in enumerate(chapters):
+        if i in known or not any(c["start"] <= page <= c["end"] for page in marked):
+            continue
+        cut = annotations.cut_pages(doc.pdf, c["start"], c["end"])
+        too_large = len(cut) > MAX_UPLOAD_BYTES
+        url = _with_query(tablet["chapters_url"], index=i, **({"too_large": 1} if too_large else {}))
+        status, _ = client.upload(url, b"" if too_large else cut, "application/pdf")
+        if status != 200:
+            return f"the Hub refused chapter {i + 1} (HTTP {status})"
+    return None
 
 
 def deliver(client: HubClient, job_id: str, body: dict,
@@ -817,13 +900,11 @@ def tablet_times(cache_path: str, wanted: set[str]) -> dict[str, int] | None:
     return None if docs is None else {path: ms for path, (ms, _) in docs.items()}
 
 
-def tablet_docs(cache_path: str, wanted: set[str]) -> dict[str, tuple[int, bool]] | None:
-    """When the tablet last changed each document in `wanted` (path, as rmapi
-    names it: /Folder/Name), in epoch ms, and whether it is tagged "read", from
-    rmapi's tree cache. A document in the trash or marked deleted is left out,
-    as is one not found. None when the cache is missing or not the shape rmapi
-    0.0.3x writes. Only paths in `wanted` are returned: nothing else on the
-    tablet, its tags included, leaves this function."""
+def _tree_docs(cache_path: str):
+    """Every live document in rmapi's tree cache as (id, path, epoch ms, its
+    cached .content), or None when the cache is missing or not the shape
+    rmapi 0.0.3x writes. A document in the trash or marked deleted is left out.
+    Callers keep only what the Hub asked about."""
     try:
         with open(cache_path, "r", encoding="utf-8") as fh:
             tree = json.load(fh)
@@ -857,21 +938,60 @@ def tablet_docs(cache_path: str, wanted: set[str]) -> dict[str, tuple[int, bool]
             cur = parent
         return None
 
-    docs: dict[str, tuple[int, bool]] = {}
+    out = []
     for doc_id, m in meta.items():
         if m.get("type") != "DocumentType":
             continue
         path = path_of(doc_id)
-        if path is None or path not in wanted:
+        if path is None:
             continue
         try:
             ms = int(m.get("lastModified"))
         except (TypeError, ValueError):
             continue
         if ms > 0:
-            seen_ms, seen_read = docs.get(path, (0, False))
-            docs[path] = (max(seen_ms, ms), seen_read or _read_tagged(content[doc_id]))
+            out.append((doc_id, path, ms, content[doc_id]))
+    return out
+
+
+def tablet_docs(cache_path: str, wanted: set[str]) -> dict[str, tuple[int, bool]] | None:
+    """When the tablet last changed each document in `wanted` (path, as rmapi
+    names it: /Folder/Name), in epoch ms, and whether it is tagged "read", from
+    rmapi's tree cache. A document in the trash or marked deleted is left out,
+    as is one not found. None when the cache is missing or not the shape rmapi
+    0.0.3x writes. Only paths in `wanted` are returned: nothing else on the
+    tablet, its tags included, leaves this function."""
+    tree = _tree_docs(cache_path)
+    if tree is None:
+        return None
+    docs: dict[str, tuple[int, bool]] = {}
+    for _, path, ms, content in tree:
+        if path not in wanted:
+            continue
+        seen_ms, seen_read = docs.get(path, (0, False))
+        docs[path] = (max(seen_ms, ms), seen_read or _read_tagged(content))
     return docs
+
+
+def scan_docs(cache_path: str, folders: set[str], skip: set[str]) -> list[dict] | None:
+    """The PDFs directly in one of `folders` (audience folders the Hub named
+    for the import) whose path is not in `skip` (the Hub's own sends), as
+    {doc_id, doc_path, modified, read?}, at most MAX_CHECK_DOCS. Notebooks,
+    EPUBs, subfolders and everything outside those folders stay here."""
+    tree = _tree_docs(cache_path)
+    if tree is None:
+        return None
+    out = []
+    for doc_id, path, ms, content in sorted(tree, key=lambda d: d[1]):
+        if posixpath.dirname(path) not in folders or path in skip:
+            continue
+        if not isinstance(content, dict) or content.get("fileType") != "pdf":
+            continue
+        entry = {"doc_id": doc_id, "doc_path": path, "modified": _iso_ms(ms)}
+        if _read_tagged(content):
+            entry["read"] = True
+        out.append(entry)
+    return out[:MAX_CHECK_DOCS]
 
 
 def _iso_ms(ms: int) -> str:
@@ -884,11 +1004,12 @@ def check_tablet(client: HubClient, *, rmapi_bin: str) -> dict:
     summary. Never raises for rmapi, the cache or the Hub being briefly down,
     so the jobs that follow still run; a rejected key still raises."""
     try:
-        docs = client.check_docs()
+        listed = client.check_docs()
     except HubUnreachable as exc:
         log(f"tablet check skipped: {exc}")
         return {}
-    if not docs:
+    docs, folders = listed or ([], [])
+    if not docs and not folders:
         return {}
     # The file's mtime is wall-clock time, so this is too.
     started = time.time()
@@ -903,7 +1024,8 @@ def check_tablet(client: HubClient, *, rmapi_bin: str) -> dict:
     except OSError:
         fresh = False
     found = tablet_docs(cache, {d["doc_path"] for d in docs}) if fresh else None
-    if found is None:
+    new = scan_docs(cache, set(folders), {d["doc_path"] for d in docs}) if fresh and folders else []
+    if found is None or new is None:
         log("tablet check skipped: rmapi's tree cache is missing, stale or unreadable")
         return {"tablet_check": "cache unreadable"}
     report = []
@@ -916,10 +1038,12 @@ def check_tablet(client: HubClient, *, rmapi_bin: str) -> dict:
             entry["read"] = True
         report.append(entry)
     log(f"tablet check: {len(report)} of {len(docs)} document(s) found on the tablet")
-    if not report:
+    if folders:
+        log(f"tablet check: {len(new)} PDF(s) in {len(folders)} import folder(s)")
+    if not report and not new:
         return {"tablet_check": "none found", "auto_pulls": 0}
     try:
-        status, reply = client.post_check(report)
+        status, reply = client.post_check(report, new if folders else None)
     except HubUnreachable as exc:
         log(f"tablet check not posted: {exc}")
         return {"tablet_check": "not posted"}
@@ -976,7 +1100,7 @@ def tick(client: HubClient | None = None, *, max_jobs: int = MAX_JOBS,
             if packet is None:
                 break
             summary["jobs"] += 1
-            if packet.get("kind") == PULL_KIND:
+            if packet.get("kind") in (PULL_KIND, IMPORT_KIND):
                 problem = _pull_problem(packet)
                 if problem:
                     log(f"job {packet.get('id')!s:.64}: malformed tablet packet ({problem})")
@@ -985,7 +1109,7 @@ def tick(client: HubClient | None = None, *, max_jobs: int = MAX_JOBS,
                         break
                     body, stop = {"error": f"malformed task packet: {problem}"}, False
                 else:
-                    log(f"job {packet['id']}: {PULL_KIND} from {TABLET_TARGET}, base {client.base_url}")
+                    log(f"job {packet['id']}: {packet['kind']} from {TABLET_TARGET}, base {client.base_url}")
                     body, stop = run_pull(client, packet, rmapi_bin=rmapi_bin, clock=clock)
                     if "error" in body:
                         log(f"job {packet['id']}: {body['error']}")

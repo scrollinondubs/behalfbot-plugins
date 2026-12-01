@@ -9,7 +9,8 @@ A POST under /api/founder-os/agent/tablet-pulls/ is a tablet_pull upload: its
 raw bytes go to `uploads`, and `upload_status` maps a path prefix to the status
 it gets (200 with {"status": "imported"} by default). `check_docs` is what GET
 agent/tablet-check answers ({"docs": [...]}); None, the default, answers 404 as a
-Hub from before the check does. A POST to it gets `check_reply` and calls
+Hub from before the check does. `scan_folders`, when set, goes in that answer too,
+as a Hub with the PDF import on names its audience folders. A POST to it gets `check_reply` and calls
 `on_check` with the body, which can queue the pulls the check asked for. Every
 request is recorded with its Authorization header and parsed body.
 """
@@ -29,7 +30,7 @@ CHECK = "/api/founder-os/agent/tablet-check"
 class FakeHub:
     def __init__(self, jobs=None, *, key="", result_status=None, next_status=None, files=None,
                  redirects=None, upload_status=None, result_delay=None, check_docs=None,
-                 check_reply=None, on_check=None):
+                 check_reply=None, on_check=None, scan_folders=None):
         self.jobs = list(jobs or [])
         self.files = dict(files or {})
         self.redirects = dict(redirects or {})
@@ -43,6 +44,7 @@ class FakeHub:
         # Job ids whose result was saved, whether or not the runner heard back.
         self.taken: set[str] = set()
         self.check_docs = check_docs
+        self.scan_folders = scan_folders
         self.check_reply = check_reply if check_reply is not None else {"seen": 0, "queued": 0}
         self.on_check = on_check
         self.uploads: list[dict] = []
@@ -91,7 +93,10 @@ class FakeHub:
                 if self.path == CHECK and fake.check_docs is not None:
                     if not self._authorised():
                         return self._send(401, {"error": "bad key"})
-                    return self._send(200, {"docs": fake.check_docs})
+                    body = {"docs": fake.check_docs}
+                    if fake.scan_folders is not None:
+                        body["scan_folders"] = fake.scan_folders
+                    return self._send(200, body)
                 if self.path != NEXT:
                     return self._send(404, {"error": "not found"})
                 if not self._authorised():

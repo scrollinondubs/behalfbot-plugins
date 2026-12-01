@@ -27,6 +27,7 @@ import pathlib
 import stat
 import subprocess
 import sys
+import io
 import tempfile
 import textwrap
 import unittest
@@ -47,6 +48,8 @@ from vcl_runner.runner import doc_version, tablet_docs, tablet_times  # noqa: E4
 
 HAVE_RMSCENE = importlib.util.find_spec("rmscene") is not None
 NEEDS_RMSCENE = unittest.skipUnless(HAVE_RMSCENE, "rmscene is not installed (the BehalfBot image has it)")
+NEEDS_PYPDF = unittest.skipUnless(importlib.util.find_spec("pypdf") is not None,
+                                  "pypdf is not installed (only a tablet_import with marks needs it)")
 
 # Distinctive, so a leak anywhere is unambiguous.
 KEY = "vcl_fos_TESTKEY0123456789abcdefLEAKCANARY"
@@ -597,15 +600,16 @@ class RunnerTest(unittest.TestCase):
     # --- the tablet check -------------------------------------------------------
 
     def tree(self, *entries: tuple) -> str:
-        """An rmapi tree cache: (id, name, parent, kind, lastModified ms, extra metadata[, tags])."""
+        """An rmapi tree cache: (id, name, parent, kind, lastModified ms, extra metadata[, tags[, file
+        type]])."""
         docs = []
-        for doc_id, name, parent, kind, modified, extra, *tags in entries:
+        for doc_id, name, parent, kind, modified, extra, *rest in entries:
             meta = {"visibleName": name, "parent": parent, "type": kind, "lastModified": str(modified),
                     "deleted": False, **extra}
             doc = {"DocumentID": doc_id, "Hash": "0" * 64, "Files": [], "Metadata": meta}
-            if tags:
-                doc["Content"] = {"fileType": "pdf", "tags": [{"name": t, "timestamp": 1795341923434}
-                                                             for t in tags[0]]}
+            if rest:
+                doc["Content"] = {"fileType": rest[1] if len(rest) > 1 else "pdf",
+                                  "tags": [{"name": t, "timestamp": 1795341923434} for t in rest[0]]}
             docs.append(doc)
         path = pathlib.Path(self.tmp.name) / "tree.json"
         path.write_text(json.dumps({"Hash": "0" * 64, "Generation": 1, "SchemaVersion": 4, "Docs": docs,
@@ -695,6 +699,147 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.rmapi_calls(), [])
         self.assertEqual(fake.check_posts(), [])
         self.assertEqual(summary["posted"], 1)
+
+    # --- the PDF import ----------------------------------------------------------
+
+    IMPORT_FOLDER = "/FounderOS/Kite School/Heavy riders"
+    IMPORT_TABLET = (
+        ("f1", "FounderOS", "", "CollectionType", 1, {}),
+        ("f2", "Kite School", "f1", "CollectionType", 1, {}),
+        ("f3", "Heavy riders", "f2", "CollectionType", 1, {}),
+        ("f4", "Sub", "f3", "CollectionType", 1, {}),
+        ("i1", "Wisereads Vol. 171", "f3", "DocumentType", 1795256130250, {}, ["Read"]),
+        ("i2", "A book", "f3", "DocumentType", 1795256130250, {}, [], "epub"),
+        ("i3", "My sketches", "f3", "DocumentType", 1795256130250, {}, [], "notebook"),
+        ("i4", "Deeper down", "f4", "DocumentType", 1795256130250, {}, []),
+        ("i5", "Loose in the venture", "f2", "DocumentType", 1795256130250, {}, []),
+        ("i6", "Sent by the Hub", "f3", "DocumentType", 1795256130250, {}, []),
+        ("i7", "Binned", "trash", "DocumentType", 1795256130250, {}, []),
+        ("d5", "Private diary", "", "DocumentType", 1795300000000, {}, []),
+    )
+
+    def test_the_import_reports_only_pdfs_directly_in_the_folders_the_hub_named(self):
+        named = [{"send_id": "s6", "doc_path": f"{self.IMPORT_FOLDER}/Sent by the Hub"}]
+        folders = [self.IMPORT_FOLDER, "/FounderOS/Kite School", "/Sean Private/Notes",
+                   "/FounderOS/../Sean Private", "/FounderOS/Kite School/Heavy riders/Sub"]
+        with FakeHub(key=KEY, check_docs=named, scan_folders=folders,
+                     check_reply={"seen": 1, "queued": 1, "assimilated": 0, "found": 1}) as fake:
+            summary, proc = self.run_gate(fake, **self.check_env(self.tree(*self.IMPORT_TABLET)))
+        self.assertEqual([c["argv"] for c in self.rmapi_calls()], [["-ni", "ls", "/"]])
+        self.assertEqual(fake.check_posts()[0]["body"], {
+            "docs": [{"send_id": "s6", "modified": "2026-11-21T10:15:30.250Z"}],
+            "found": [{"doc_id": "i1", "doc_path": f"{self.IMPORT_FOLDER}/Wisereads Vol. 171",
+                       "modified": "2026-11-21T10:15:30.250Z", "read": True}],
+        }, "PDFs only, directly in the audience folder, never the Hub's own send twice")
+        leaked = json.dumps(fake.requests) + proc.stderr
+        for name in ("A book", "My sketches", "Deeper down", "Loose in the venture", "Binned", "Private diary"):
+            self.assertNotIn(name, leaked)
+        self.assertEqual(summary["auto_pulls"], 1)
+        self.assertIn("1 PDF(s) in 1 import folder(s)", proc.stderr)
+
+    def test_the_import_lists_the_tablet_even_with_nothing_sent(self):
+        with FakeHub(key=KEY, check_docs=[], scan_folders=[self.IMPORT_FOLDER]) as fake:
+            summary, _ = self.run_gate(fake, **self.check_env(self.tree(*self.IMPORT_TABLET)))
+        self.assertEqual([c["argv"] for c in self.rmapi_calls()], [["-ni", "ls", "/"]])
+        self.assertEqual([d["doc_id"] for d in fake.check_posts()[0]["body"]["found"]], ["i6", "i1"])
+        self.assertEqual(summary["tablet_check"], "done")
+
+    def import_packet(self, known_chapters=None, **kw) -> dict:
+        p = pull_packet("imp-1", **kw)
+        p["kind"] = "tablet_import"
+        base = "/api/founder-os/agent/tablet-pulls/imp-1"
+        p["tablet"]["document_url"] = f"{base}/document"
+        p["tablet"]["pages_url"] = f"{base}/pages"
+        p["tablet"].update(digest_url=f"{base}/digest", chapters_url=f"{base}/chapters",
+                           known_chapters=known_chapters or [])
+        return p
+
+    def write_import_doc(self, marks: bool = True) -> str:
+        import rm_fixtures
+        path = pathlib.Path(self.tmp.name) / "import.rmdoc"
+        pdf = rm_fixtures.build_digest_pdf() if marks else rm_fixtures.PDF_BYTES
+        path.write_bytes(rm_fixtures.build_rmdoc(pdf=pdf, marks=marks))
+        return str(path)
+
+    @NEEDS_RMSCENE
+    @NEEDS_PYPDF
+    def test_an_import_posts_the_map_then_each_new_marked_chapter_then_the_marks(self):
+        import pypdf
+        doc = self.write_import_doc()
+        with FakeHub(key=KEY) as fake:
+            fake.jobs.append(self.import_packet(known_chapters=[0]))
+            summary, proc = self.run_gate(fake, FAKE_RMAPI_DOC=doc)
+        base = "/api/founder-os/agent/tablet-pulls/imp-1"
+        self.assertEqual([u["path"] for u in fake.uploads], [
+            f"{base}/digest", f"{base}/chapters?index=1",
+            f"{base}/pages?page=2&inserted=0", f"{base}/pages?page=2&inserted=1",
+        ], "the map, then only the marked chapter the Hub has no item for, then the ink; never the whole file")
+        digest = json.loads(fake.uploads[0]["data"])
+        self.assertEqual(fake.uploads[0]["type"], "application/json")
+        self.assertEqual(digest["pages"], 5)
+        self.assertTrue(digest["digest"])
+        self.assertEqual([(c["title"], c["start"], c["end"]) for c in digest["chapters"]],
+                         [("Cover", 1, 1), ("Two", 2, 3), ("Three", 4, 5)])
+        self.assertEqual(digest["chapters"][1]["url"], "https://example.com/two")
+        chapter = fake.uploads[1]
+        self.assertEqual(chapter["type"], "application/pdf")
+        cut = pypdf.PdfReader(io.BytesIO(chapter["data"]))
+        self.assertEqual(len(cut.pages), 2, "pages 2-3 of the file")
+        self.assertEqual(cut.attachments, {}, "the chapter carries no copy of the digest")
+        for u in fake.uploads:
+            self.assertEqual(u["_auth"], f"Bearer {KEY}")
+        body = fake.results()[0]["body"]
+        self.assertEqual(len(body["highlights"]), 3)
+        self.assertEqual((summary["posted"], summary["failed_steps"]), (1, 0))
+        self.assertIn("tablet_import from remarkable", proc.stderr)
+        self.assertEqual(self.claude_calls(), [])
+
+    @NEEDS_RMSCENE
+    def test_an_import_with_no_marks_sends_nothing_but_its_version(self):
+        doc = self.write_import_doc(marks=False)
+        with FakeHub(key=KEY) as fake:
+            fake.jobs.append(self.import_packet())
+            self.run_gate(fake, FAKE_RMAPI_DOC=doc)
+        self.assertEqual(fake.uploads, [])
+        self.assertEqual(fake.results()[0]["body"],
+                         {"ok": True, "doc_version": "2026-10-25T15:00:00Z", "highlights": [], "pages": []})
+
+    @NEEDS_RMSCENE
+    def test_an_import_stops_before_any_mark_when_the_hub_refuses_a_chapter(self):
+        if importlib.util.find_spec("pypdf") is None:
+            self.skipTest("pypdf is not installed")
+        doc = self.write_import_doc()
+        base = "/api/founder-os/agent/tablet-pulls/imp-1"
+        with FakeHub(key=KEY, upload_status={f"{base}/chapters?index=1": 400}) as fake:
+            fake.jobs.append(self.import_packet())
+            self.run_gate(fake, FAKE_RMAPI_DOC=doc)
+        self.assertEqual(fake.results()[0]["body"], {"error": "the Hub refused chapter 2 (HTTP 400)"})
+        self.assertFalse(any("/pages" in u["path"] for u in fake.uploads))
+
+    @NEEDS_RMSCENE
+    def test_an_import_without_pypdf_posts_a_clear_error(self):
+        shadow = pathlib.Path(self.tmp.name) / "shadow"
+        (shadow / "pypdf").mkdir(parents=True)
+        (shadow / "pypdf" / "__init__.py").write_text("raise ImportError('simulated: not installed')\n")
+        doc = pathlib.Path(self.tmp.name) / "import.rmdoc"
+        import rm_fixtures
+        doc.write_bytes(rm_fixtures.build_rmdoc(pdf=b"%PDF-1.7\n"))
+        with FakeHub(key=KEY) as fake:
+            fake.jobs.append(self.import_packet())
+            summary, _ = self.run_gate(fake, FAKE_RMAPI_DOC=str(doc), PYTHONPATH=str(shadow))
+        self.assertEqual(fake.results()[0]["body"],
+                         {"error": "import failed: pypdf not installed: pip install 'pypdf==6.21.4' on the BehalfBot"})
+        self.assertEqual(fake.uploads, [])
+        self.assertEqual(summary["count"], 0)
+
+    def test_an_import_packet_with_no_digest_url_is_malformed(self):
+        with FakeHub(key=KEY) as fake:
+            p = self.import_packet()
+            del p["tablet"]["digest_url"]
+            fake.jobs.append(p)
+            self.run_gate(fake)
+        self.assertEqual(fake.results()[0]["body"], {"error": "malformed task packet: no tablet.digest_url"})
+        self.assertEqual(self.rmapi_calls(), [])
 
     def test_a_hub_without_the_tablet_check_runs_jobs_as_before(self):
         with FakeHub([packet("j1", ["a"])], key=KEY) as fake:

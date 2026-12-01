@@ -258,12 +258,46 @@ it, run `pip install 'rmscene>=0.6,<1'` for the account that runs the
 heartbeat; until then every pull posts `pull failed: rmscene not installed`
 and every other job is unaffected. The PNG is drawn with the standard library.
 
+## PDFs the student puts on the tablet (tablet_import jobs)
+
+When the student turns on "Bring in PDFs I mark up on my reMarkable" in the
+Hub, the tablet check also names their audience folders (`scan_folders`, each
+`/FounderOS/<venture>/<audience>`). The runner takes only folders of exactly
+that shape, whatever the Hub sends. From the same one listing it reports every
+PDF directly in one of them that the Hub did not send (`found`: its document
+id, path, change time and `read` tag). Notebooks, EPUBs, subfolders and
+everything outside those folders never leave the install. With the switch off
+the Hub names no folder and nothing changes.
+
+The Hub queues a `tablet_import` for a document the first time it sees it and
+whenever the tablet changed it since. That is a `tablet_pull` with three more
+packet fields: `digest_url`, `chapters_url` and `known_chapters`. The runner
+reads the marks as for a pull. A document with no marks posts only its
+version, so nothing of it leaves the install and it is not read again until it
+changes. One with marks posts, in this order:
+
+1. `digest_url`: the chapter map as JSON. That is the `digest.json` the
+   Readwise digest embeds (title, url, author and page range of each story),
+   or one chapter, the whole file, for a plain PDF.
+2. `chapters_url?index=N`: the pages of each chapter with a mark that is not
+   in `known_chapters`, cut out as a PDF of their own. A cut over 4 MB goes as
+   an empty body with `too_large=1`. The Hub makes each chapter a Threads item
+   before any mark on it arrives, so the runner stops at the first chapter the
+   Hub refuses.
+3. The handwritten pages and the result with the highlights, as a pull. The
+   whole file is never posted.
+
+Reading the PDF needs [pypdf](https://github.com/py-pdf/pypdf) (BSD-3-Clause):
+run `pip install 'pypdf==6.21.4'` for the account that runs the heartbeat.
+Without it an import with marks posts `import failed: pypdf not installed`;
+every other job is unaffected.
+
 ## Layout
 
 ```
 bin/vcl-runner                    CLI: setup, tick
 vcl_runner/                       claim Hub jobs, run them through claude -p (or rmapi), post results
-vcl_runner/annotations.py         read highlights and handwriting off a reMarkable document (tablet_pull)
+vcl_runner/annotations.py         read highlights and handwriting off a reMarkable document (tablet_pull), and an import's chapters
 scripts/gather-vcl-runner.sh      the heartbeat gate (JSON on stdout, work done here)
 triggers/run-fos.sh               "run fos": the same tick now, one line for the owner
 skills/run-fos/SKILL.md           tells the owner's session when and how to run it
@@ -273,5 +307,6 @@ tests/rm_fixtures.py              a synthetic .rmdoc written with rmscene's own 
 ```
 
 Run the tests with `python3 vcl-runner/tests/test_vcl_runner.py`. The tests
-that read a real .rm document skip when rmscene is not installed (CI has no pip
-step); run them where it is, for example inside the BehalfBot container.
+that read a real .rm document skip when rmscene is not installed, and the import
+tests that cut a PDF skip without pypdf (CI has no pip step); run them where
+both are, for example inside the BehalfBot container.

@@ -16,6 +16,11 @@ the Hub can lay it over the PDF page it printed.
 The .rm parse needs rmscene (github.com/ricklupton/rmscene, MIT), which the
 BehalfBot image installs; it is imported only when a pull runs, so every other
 job works without it. The PNG is written with the standard library.
+
+A tablet_import also reads the PDF itself: its chapter map (the digest.json a
+Readwise digest embeds) and the pages of one chapter cut out as a PDF of their
+own. That needs pypdf (github.com/py-pdf/pypdf, BSD-3-Clause), imported only
+when an import with marks runs.
 """
 from __future__ import annotations
 
@@ -37,6 +42,10 @@ PAGE_HEIGHT = 1872
 MAX_HEIGHT = PAGE_HEIGHT * 2
 MAX_ZIP_BYTES = 200 * 1024 * 1024
 MAX_HIGHLIGHT_CHARS = 2000
+PYPDF_PIN = "pypdf==6.21.4"
+DIGEST_NAME = "digest.json"
+MAX_DIGEST_BYTES = 1024 * 1024
+MAX_CHAPTERS = 200
 
 # rmscene's Pen ids. Erasers leave no ink of their own.
 ERASERS = {6, 8}
@@ -222,6 +231,76 @@ def read_document(path: str) -> DocumentMarks:
             if marks.highlights or marks.strokes:
                 pages.append(marks)
     return DocumentMarks(pages=pages, pdf=pdf)
+
+
+# --- the PDF of an import ------------------------------------------------------------
+
+
+def _load_pypdf():
+    try:
+        import pypdf
+    except ImportError:
+        raise AnnotationsUnavailable(f"pypdf not installed: pip install '{PYPDF_PIN}' on the BehalfBot") from None
+    return pypdf
+
+
+def _reader(pdf: bytes):
+    pypdf = _load_pypdf()
+    try:
+        return pypdf.PdfReader(io.BytesIO(pdf))
+    except Exception as exc:  # pypdf raises its own PdfReadError and plain ValueError alike
+        raise AnnotationsUnavailable(f"the PDF cannot be read ({type(exc).__name__})") from None
+
+
+def _digest_chapters(reader, pages: int) -> list[dict] | None:
+    """The chapters of an embedded digest.json, in order, or None when the
+    file has none or it is not the shape the Readwise digest writes. The Hub
+    checks them again; this only keeps out what could never be a chapter."""
+    try:
+        raw = (reader.attachments or {}).get(DIGEST_NAME)
+    except Exception:  # a broken name tree is a plain PDF
+        return None
+    blob = raw[0] if isinstance(raw, list) and raw else raw
+    if not isinstance(blob, (bytes, bytearray)) or len(blob) > MAX_DIGEST_BYTES:
+        return None
+    try:
+        data = json.loads(blob)
+    except ValueError:
+        return None
+    items = data.get("chapters") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return None
+    out = []
+    for c in items[:MAX_CHAPTERS]:
+        start, end = (c.get("start"), c.get("end")) if isinstance(c, dict) else (None, None)
+        if not (isinstance(start, int) and isinstance(end, int) and 1 <= start <= end <= pages):
+            return None
+        out.append({k: c[k] for k in ("title", "url", "author") if isinstance(c.get(k), str)}
+                   | {"start": start, "end": end})
+    return out or None
+
+
+def read_chapters(pdf: bytes, name: str) -> tuple[int, list[dict], bool]:
+    """(page count, chapters [{title, url, author, start, end}], from a digest).
+    A PDF with no digest.json is one chapter: the whole file, named `name`."""
+    reader = _reader(pdf)
+    pages = len(reader.pages)
+    chapters = _digest_chapters(reader, pages)
+    if chapters:
+        return pages, chapters, True
+    return pages, [{"title": name, "start": 1, "end": pages}], False
+
+
+def cut_pages(pdf: bytes, start: int, end: int) -> bytes:
+    """Pages start..end (1-based, inclusive) as a PDF of their own."""
+    pypdf = _load_pypdf()
+    reader = _reader(pdf)
+    writer = pypdf.PdfWriter()
+    for i in range(start - 1, min(end, len(reader.pages))):
+        writer.add_page(reader.pages[i])
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
 
 
 # --- the PNG ----------------------------------------------------------------------

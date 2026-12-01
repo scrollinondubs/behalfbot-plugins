@@ -83,7 +83,24 @@ def _page(pid, redir=None, idx="ba", deleted=False):
     return page
 
 
-def build_rmdoc() -> bytes:
+def build_digest_pdf() -> bytes:
+    """A five-page PDF with the digest.json the Readwise digest embeds: a cover
+    (page 1), the story "Two" on pages 2-3 and "Three" on pages 4-5. Needs pypdf."""
+    from pypdf import PdfWriter
+    w = PdfWriter()
+    for _ in range(5):
+        w.add_blank_page(width=445, height=595)
+    w.add_attachment("digest.json", json.dumps({"title": "Vol. 171", "chapters": [
+        {"title": "Cover", "url": "", "author": "", "start": 1, "end": 1},
+        {"title": "Two", "url": "https://example.com/two", "author": "A", "start": 2, "end": 3},
+        {"title": "Three", "url": "https://example.com/three", "author": "B", "start": 4, "end": 5},
+    ]}).encode())
+    out = io.BytesIO()
+    w.write(out)
+    return out.getvalue()
+
+
+def build_rmdoc(pdf: bytes = PDF_BYTES, marks: bool = True) -> bytes:
     pages = [
         ("p-one", 0, "ba", False, [_glyph(HIGHLIGHT_1, 1632), _glyph(HIGHLIGHT_2, 1677)]),
         ("p-two", 1, "bb", False, [_line([(-650, 300), (-500, 320), (-400, 300)]),
@@ -101,10 +118,12 @@ def build_rmdoc() -> bytes:
     with zipfile.ZipFile(out, "w") as zf:
         zf.writestr(f"{DOC_ID}.content", json.dumps(content))
         zf.writestr(f"{DOC_ID}.metadata", json.dumps({"visibleName": "Safari reading", "type": "DocumentType"}))
-        zf.writestr(f"{DOC_ID}.pdf", PDF_BYTES)
+        zf.writestr(f"{DOC_ID}.pdf", pdf)
         for pid, _, _, _, items in pages:
-            if items:
+            if items and marks:
                 zf.writestr(f"{DOC_ID}/{pid}.rm", _rm(items))
-        zf.writestr(f"{DOC_ID}.highlights/p-one.json",
-                    json.dumps({"highlights": [[{"text": LEGACY_HIGHLIGHT, "color": 3, "start": 10, "length": 31}]]}))
+        if marks:
+            zf.writestr(f"{DOC_ID}.highlights/p-one.json",
+                        json.dumps({"highlights": [[{"text": LEGACY_HIGHLIGHT, "color": 3, "start": 10,
+                                                     "length": 31}]]}))
     return out.getvalue()
