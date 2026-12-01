@@ -70,7 +70,7 @@ def replies(mailbox, target: dict, sent: list[dict]) -> list:
     domain = (target.get("org_domain") or "").lower()
     people = sorted(wrote_to | ({target["contact_email"].lower()} if target.get("contact_email") else set()))
     who = f"from:@{domain}" if domain and domain not in FREEMAIL else (
-        " OR ".join(f"from:{a}" for a in people) if people else None)
+        "(" + " OR ".join(f"from:{a}" for a in people) + ")" if people else None)
     if who:
         after = (since - timedelta(days=1)).strftime("%Y/%m/%d")
         for tid in mailbox.search_threads(f"{who} after:{after}"):

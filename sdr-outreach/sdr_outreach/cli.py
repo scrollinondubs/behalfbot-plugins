@@ -185,6 +185,10 @@ def cmd_contacts(ctx, a) -> int:
         print("no such target on an SDR pipeline", file=sys.stderr)
         return 1
     m, action = a.member, a.action
+    why = taint.tainted() if action in ("add", "primary") else None
+    if why:
+        raise contacts.ContactError(f"this session read outside text ({why}); change who gets mail from a fresh "
+                                    "session")
     if action == "add":
         role = contacts.clean_role(a.role)
         notes = (a.notes or "").strip() or None

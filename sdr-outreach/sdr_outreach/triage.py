@@ -73,10 +73,12 @@ def apply(store, inbound_id: int, intent: str, summary: str | None, today: date)
     store.set_stage(target["member_id"], stage, NEXT_STEP[intent], due)
     suppressed = False
     if intent == "opt_out":
-        in_thread = {(t.get("to_address") or "").lower() for t in store.touches(target["member_id"])
+        touches = store.touches(target["member_id"])
+        in_thread = {(t.get("to_address") or "").lower() for t in touches
                      if row.get("thread_id") and t.get("thread_id") == row["thread_id"]} - {""}
+        wrote_to = {(t.get("to_address") or "").lower() for t in touches} - {""}
         primary = (target.get("contact_email") or "").lower()
-        for address in ({(row.get("from_address") or "").lower()} | (in_thread or {primary})) - {""}:
+        for address in ({(row.get("from_address") or "").lower()} | (in_thread or wrote_to or {primary})) - {""}:
             if store.suppress("opt_out", address=address, note=f"opted out by reply {row['message_id']}"):
                 suppressed = True
     return {"member_id": target["member_id"], "stage": stage, "suppressed": suppressed}

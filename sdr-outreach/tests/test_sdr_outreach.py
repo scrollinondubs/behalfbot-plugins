@@ -933,6 +933,30 @@ class DealContacts(Base):
         self.assertIn("PRIMARY", out)
         self.assertIn("gatekeeper", out)
 
+    def test_a_tainted_session_cannot_add_an_address_or_move_the_primary(self) -> None:
+        mid, ana, rui = self.deal()
+        with mock.patch.object(taint, "tainted", return_value="web"):
+            for argv in (("add", "--name", "Eve", "--email", "eve@example.org"), ("primary", str(rui))):
+                rc, _, err = self.cli("contacts", str(mid), *argv)
+                self.assertEqual(rc, 1)
+                self.assertIn("fresh session", err)
+            self.assertEqual(self.cli("contacts", str(mid), "role", str(rui), "legal")[0], 0)
+        self.assertEqual(self.store.target(mid)["contact_id"], ana)
+        self.assertFalse([c for c in self.store.contacts.values() if c["name"] == "Eve"])
+
+    def test_opt_out_in_a_new_thread_suppresses_whoever_was_written_to(self) -> None:
+        mid, ana, rui = self.deal()
+        r = make_draft(self.store, self.mail, self.cfg, mid, "Build nights", BODY.replace("Hi Ana", "Hi Rui"),
+                       now=TUE, home=self.home, to_role="gatekeeper")
+        self.mail.send_draft(r.draft_id, TUE + timedelta(minutes=30))
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(hours=1), home=self.home)
+        self.mail.receive("t-fresh", "office@example.org", TUE + timedelta(days=1), text="Stop.")
+        self.mail.searches["from:@example.org"] = ["t-fresh"]
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(days=1, hours=1), home=self.home)
+        iid = self.store.inbound(mid)[0]["id"]
+        triage.apply(self.store, iid, "opt_out", None, TUE.date())
+        self.assertEqual({x["address"] for x in self.store.supp}, {"office@example.org", "rui@example.org"})
+
     def test_pipelines_show_the_primary_and_the_contact_count(self) -> None:
         mid, ana, rui = self.deal()
         rc, out, _ = self.cli("pipelines")
