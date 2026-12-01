@@ -1,12 +1,18 @@
 """sdr - the bizdev pipeline on the chassis CRM. Drafts only; nothing here sends mail.
 
     sdr status                                    the rails right now
-    sdr pipelines                                 SDR pipelines and their targets by stage
+    sdr pipelines                                 SDR pipelines and their targets by stage, with contacts
     sdr seed --list NAME FILE.md [--apply]        a markdown table into a pipeline (dry run by default)
     sdr research MEMBER [--web]                   the free sources; --web reads the org's home page (taints)
     sdr brief MEMBER [--facts F.json [--warm W.json]]  show the brief, or save a sourced one
     sdr enrich MEMBER OP [--full-name N] [--email A] [--role R] [--query Q]   paid, capped, after research
-    sdr draft MEMBER --subject S --body FILE      one gated Gmail draft
+    sdr draft MEMBER --subject S --body FILE [--to-role R | --contact ID]
+                                                  one gated Gmail draft, to the primary by default
+    sdr contacts MEMBER                           the deal's contacts and their roles
+    sdr contacts MEMBER add (--contact ID | --name N [--email A]) [--role R] [--notes T]
+    sdr contacts MEMBER role CONTACT ROLE [--notes T]
+    sdr contacts MEMBER primary CONTACT
+    sdr contacts MEMBER remove CONTACT            off the deal; the contact stays in the CRM
     sdr ratify LIST                               the proof-of-concept draft was approved: continue
     sdr sweep                                     the clock: sent, replies, what is due (JSON)
     sdr reply MEMBER                              untriaged replies, fenced (taints the session)
@@ -15,7 +21,9 @@
     sdr owed [--json]                             replies waiting on an answer
     sdr suppress (--address A | --domain D) [--reason R]
 
-MEMBER is the CRM membership id of a target (shown by `sdr pipelines`).
+MEMBER is the CRM membership id of a target (shown by `sdr pipelines`). CONTACT is
+a CRM contact id (shown by `sdr contacts MEMBER`). Roles: champion, decision_maker,
+budget_owner, technical, gatekeeper, finance, legal, user, other.
 Exit 0 on success, 1 when refused or failed, 2 on bad usage.
 """
 from __future__ import annotations
@@ -27,7 +35,7 @@ import sys
 from datetime import date, datetime, timezone
 
 from . import config as config_mod
-from . import enrich, machine, research, seed, triage
+from . import contacts, enrich, machine, research, seed, triage
 from .draft import DraftRefused, make_draft
 
 from .sequence import SequenceError
@@ -82,10 +90,13 @@ def cmd_status(ctx, a) -> int:
 def cmd_pipelines(ctx, a) -> int:
     for p in ctx.store.pipelines():
         print(f"{p['list_id']}  {p['name']}  style {'ratified' if p['style_ratified'] else 'not ratified'}")
+        counts = ctx.store.deal_contact_counts(p["list_id"])
         for t in ctx.store.targets(list_id=p["list_id"]):
-            who = t.get("contact_name") or "no contact"
+            n = counts.get(t["member_id"], 0)
+            who = (f"primary {t['contact_name']}" if t.get("contact_name") else "no primary") + \
+                f", {n} contact{'' if n == 1 else 's'}"
             due = f" due {t['next_step_on']}" if t.get("next_step_on") else ""
-            print(f"   {t['member_id']:>5}  {t['stage'] or '-':<11} {t.get('org_name') or who} ({who})"
+            print(f"   {t['member_id']:>5}  {t['stage'] or '-':<11} {t.get('org_name') or t.get('contact_name')} ({who})"
                   f"  owner {t.get('owner') or '-'}  next: {t.get('next_step') or '-'}{due}")
     return 0
 
@@ -128,6 +139,8 @@ def cmd_brief(ctx, a) -> int:
             return 1
         print(_json({"target": {k: target.get(k) for k in ("member_id", "stage", "org_name", "org_domain",
                                                             "contact_name", "contact_email", "owner")},
+                     "contacts": [{k: c.get(k) for k in ("contact_id", "name", "email", "role", "is_primary", "notes")}
+                                  for c in ctx.store.deal_contacts(a.member)],
                      "brief": fenced_brief(ctx.store.brief(a.member)),
                      "touches": [{k: t.get(k) for k in ("step", "kind", "state", "sent_at")}
                                  for t in ctx.store.touches(a.member)]}))
@@ -149,9 +162,60 @@ def cmd_enrich(ctx, a) -> int:
 
 def cmd_draft(ctx, a) -> int:
     body = pathlib.Path(a.body).read_text(encoding="utf-8")
-    r = make_draft(ctx.store, ctx.mailbox, ctx.cfg, a.member, a.subject, body)
-    print(_json({"status": r.status, "step": r.step, "problems": r.problems, "draft_id": r.draft_id}))
+    r = make_draft(ctx.store, ctx.mailbox, ctx.cfg, a.member, a.subject, body, contact_id=a.contact,
+                   to_role=a.to_role)
+    print(_json({"status": r.status, "step": r.step, "problems": r.problems, "draft_id": r.draft_id,
+                 "to": r.to}))
     return 0 if r.status == "drafted" else 1
+
+
+def _print_contacts(ctx, member: int) -> None:
+    rows = ctx.store.deal_contacts(member)
+    if not rows:
+        print(f"{member}: no contacts on this deal")
+    for c in rows:
+        notes = f"  {c['notes']}" if c.get("notes") else ""
+        print(f"   {c['contact_id']:>5}  {c['role']:<15} {c['name']}{' <' + c['email'] + '>' if c.get('email') else ''}"
+              f"{'  PRIMARY' if c.get('is_primary') else ''}{notes}")
+
+
+def cmd_contacts(ctx, a) -> int:
+    target = ctx.store.target(a.member)
+    if target is None:
+        print("no such target on an SDR pipeline", file=sys.stderr)
+        return 1
+    m, action = a.member, a.action
+    if action == "add":
+        role = contacts.clean_role(a.role)
+        notes = (a.notes or "").strip() or None
+        if a.contact is not None:
+            if ctx.store.contact(a.contact) is None:
+                raise contacts.ContactError(f"no contact {a.contact} in the CRM")
+            cid = a.contact
+        else:
+            name = (a.name or "").strip()
+            email = (a.email or "").strip().lower() or None
+            if not name:
+                print("give --contact ID, or --name for a new contact", file=sys.stderr)
+                return 2
+            if email and (email.count("@") != 1 or "." not in email.split("@")[1]):
+                raise contacts.ContactError("--email must look like name@example.com")
+            cid = (ctx.store.find_contact(email, name) if email else None) or \
+                ctx.store.add_contact(name, email, target.get("org_id"))
+        if not ctx.store.add_deal_contact(m, cid, role, notes):
+            raise contacts.ContactError(f"contact {cid} is already on this deal; use `sdr contacts {m} role`")
+    elif action == "role":
+        if not ctx.store.set_deal_role(m, a.contact_id, contacts.clean_role(a.role), a.notes):
+            raise contacts.ContactError(f"contact {a.contact_id} is not on this deal")
+    elif action == "primary":
+        if not ctx.store.set_primary(m, a.contact_id):
+            raise contacts.ContactError(f"contact {a.contact_id} is not on this deal; add it first")
+    elif action == "remove":
+        if not ctx.store.remove_deal_contact(m, a.contact_id):
+            raise contacts.ContactError(f"contact {a.contact_id} is not on this deal")
+    print(f"{m}: {target.get('org_name') or target.get('contact_name')}")
+    _print_contacts(ctx, m)
+    return 0
 
 
 def cmd_ratify(ctx, a) -> int:
@@ -256,7 +320,19 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument(opt)
     s.set_defaults(func=cmd_enrich)
     s = sub.add_parser("draft"); s.add_argument("member", type=int); s.add_argument("--subject", required=True)
-    s.add_argument("--body", required=True, help="file holding the plain-text body"); s.set_defaults(func=cmd_draft)
+    s.add_argument("--body", required=True, help="file holding the plain-text body")
+    who = s.add_mutually_exclusive_group()
+    who.add_argument("--to-role", choices=contacts.ROLES, help="the deal contact with this role")
+    who.add_argument("--contact", type=int, help="this contact id on the deal")
+    s.set_defaults(func=cmd_draft)
+    s = sub.add_parser("contacts"); s.add_argument("member", type=int); s.set_defaults(func=cmd_contacts, action=None)
+    acts = s.add_subparsers(dest="action")
+    x = acts.add_parser("add"); x.add_argument("--contact", type=int); x.add_argument("--name"); x.add_argument("--email")
+    x.add_argument("--role", default="other", choices=contacts.ROLES); x.add_argument("--notes")
+    x = acts.add_parser("role"); x.add_argument("contact_id", type=int); x.add_argument("role", choices=contacts.ROLES)
+    x.add_argument("--notes")
+    for name in ("primary", "remove"):
+        x = acts.add_parser(name); x.add_argument("contact_id", type=int)
     s = sub.add_parser("ratify"); s.add_argument("list"); s.set_defaults(func=cmd_ratify)
     s = sub.add_parser("sweep"); s.set_defaults(func=cmd_sweep)
     s = sub.add_parser("reply"); s.add_argument("member", type=int); s.add_argument("--all", action="store_true")
@@ -277,7 +353,7 @@ def main(argv: list[str] | None = None, ctx: Ctx | None = None) -> int:
     ctx = ctx or Ctx()
     try:
         return a.func(ctx, a)
-    except (config_mod.ConfigError, DraftRefused, SequenceError, research.BriefError, seed.SeedError,
+    except (config_mod.ConfigError, DraftRefused, SequenceError, contacts.ContactError, research.BriefError, seed.SeedError,
             triage.TriageError, enrich.EnrichRefused, machine.IllegalMove, OSError, RuntimeError) as e:
         print(f"sdr {a.command}: {e}", file=sys.stderr)
         return 1

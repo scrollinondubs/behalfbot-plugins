@@ -795,6 +795,151 @@ Some notes above the table.
 """
 
 
+class DealContacts(Base):
+    """Several contacts on one deal, each with a role; drafts pick one of them."""
+
+    def deal(self, **kw) -> tuple[int, int, int]:
+        mid = self.target(**kw)
+        t = self.store.target(mid)
+        ana = t["contact_id"]
+        rui = self.store.add_contact("Rui Costa", "rui@example.org", t["org_id"])
+        self.store.add_deal_contact(mid, rui, "gatekeeper", "screens the inbox")
+        self.store.set_deal_role(mid, ana, "champion")
+        self.store.clock = TUE
+        return mid, ana, rui
+
+    def cli(self, *argv) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = cli.main(list(argv), ctx=cli.Ctx(self.store, self.mail, self.cfg))
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_research_and_brief_list_every_contact_with_its_role(self) -> None:
+        mid, ana, rui = self.deal()
+        out = research.research(self.store, self.mail, mid, search_notes=lambda q: [])
+        got = [(c["name"], c["role"], c["is_primary"]) for c in out["crm"]["deal_contacts"]]
+        self.assertEqual(got, [("Ana Silva", "champion", True), ("Rui Costa", "gatekeeper", False)])
+        self.assertEqual(out["crm"]["deal_contacts"][1]["notes"], "screens the inbox")
+        rc, text, _ = self.cli("brief", str(mid))
+        self.assertEqual(rc, 0)
+        brief = json.loads(text)
+        self.assertEqual([(c["contact_id"], c["role"]) for c in brief["contacts"]], [(ana, "champion"), (rui, "gatekeeper")])
+
+    def test_draft_goes_to_the_primary_unless_told_a_role_or_a_contact(self) -> None:
+        mid, ana, rui = self.deal()
+        r = make_draft(self.store, self.mail, self.cfg, mid, "Build nights", BODY.replace("Hi Ana", "Hi Rui"),
+                       now=TUE, home=self.home, to_role="gatekeeper")
+        self.assertEqual((r.status, r.to), ("drafted", "rui@example.org"), r.problems)
+        self.assertEqual(self.mail.drafts[r.draft_id]["to"], "rui@example.org")
+        mid2, _, rui2 = self.deal(org="Other Org", domain="other.example", email="ana@other.example")
+        r = make_draft(self.store, self.mail, self.cfg, mid2, "Build nights", BODY, now=TUE, home=self.home)
+        self.assertEqual((r.status, r.to), ("drafted", "ana@other.example"), r.problems)
+
+    def test_role_and_contact_choices_must_be_on_the_deal(self) -> None:
+        mid, ana, rui = self.deal()
+        with self.assertRaisesRegex(DraftRefused, "nobody on this deal is finance"):
+            make_draft(self.store, self.mail, self.cfg, mid, "s", BODY, now=TUE, home=self.home, to_role="finance")
+        other = self.store.add_contact("Cy", "cy@example.org", None)
+        with self.assertRaisesRegex(DraftRefused, f"contact {other} is not on this deal"):
+            make_draft(self.store, self.mail, self.cfg, mid, "s", BODY, now=TUE, home=self.home, contact_id=other)
+        self.store.add_deal_contact(mid, other, "gatekeeper", None)
+        with self.assertRaisesRegex(DraftRefused, "2 contacts on this deal are gatekeeper"):
+            make_draft(self.store, self.mail, self.cfg, mid, "s", BODY, now=TUE, home=self.home, to_role="gatekeeper")
+        self.assertEqual(self.mail.drafts, {})
+        rc, _, err = self.cli("draft", str(mid), "--subject", "s", "--body", __file__, "--to-role", "legal")
+        self.assertEqual(rc, 1)
+        self.assertIn("nobody on this deal is legal", err)
+
+    def test_suppression_is_checked_on_the_chosen_address(self) -> None:
+        mid, ana, rui = self.deal()
+        self.store.suppress("opt_out", address="rui@example.org")
+        r = make_draft(self.store, self.mail, self.cfg, mid, "Build nights", BODY.replace("Hi Ana", "Hi Rui"),
+                       now=TUE, home=self.home, contact_id=rui)
+        self.assertEqual(r.status, "held")
+        self.assertIn("do-not-contact: opt_out", r.problems)
+        self.assertEqual(self.draft(mid).status, "drafted")
+
+    def test_follow_up_stays_with_the_first_recipient_and_a_new_person_gets_a_new_thread(self) -> None:
+        mid, ana, rui = self.deal()
+        first = self.sent_first_touch(mid)
+        self.store.set_primary(mid, rui)
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(days=3), home=self.home)
+        later = TUE + timedelta(days=7)
+        r = self.draft(mid, now=later)
+        self.assertEqual((r.status, r.to), ("drafted", "ana@example.org"), r.problems)
+        self.assertEqual(self.mail.drafts[r.draft_id]["thread_id"], first.thread_id)
+        self.store.touch_rows = {k: v for k, v in self.store.touch_rows.items() if v["draft_id"] != r.draft_id}
+        self.store.members[mid]["stage"] = "sent"
+        r = make_draft(self.store, self.mail, self.cfg, mid, "Build nights", BODY.replace("Hi Ana", "Hi Rui"),
+                       now=later, home=self.home, contact_id=rui)
+        self.assertEqual((r.status, r.to), ("drafted", "rui@example.org"), r.problems)
+        d = self.mail.drafts[r.draft_id]
+        self.assertNotEqual(d["thread_id"], first.thread_id)
+        self.assertIsNone(d["in_reply_to"])
+
+    def test_a_reply_from_any_contact_written_to_stops_the_clock_even_without_a_domain(self) -> None:
+        mid, ana, rui = self.deal(domain=None, email="ana@gmail.com")
+        rui_mail = "rui.costa@gmail.com"
+        self.store.contacts[rui]["email"] = rui_mail
+        r = make_draft(self.store, self.mail, self.cfg, mid, "Build nights", BODY.replace("Hi Ana", "Hi Rui"),
+                       now=TUE, home=self.home, contact_id=rui)
+        self.assertEqual(r.status, "drafted", r.problems)
+        self.mail.send_draft(r.draft_id, TUE + timedelta(minutes=30))
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(hours=1), home=self.home)
+        new_tid = "t-rui-new"
+        self.mail.receive(new_tid, rui_mail, TUE + timedelta(days=1), text="Sure, call me.")
+        self.mail.searches[f"from:{rui_mail}"] = [new_tid]
+        out = sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(days=1, hours=1), home=self.home)
+        self.assertEqual([x["member_id"] for x in out["replies"]], [mid])
+        self.assertEqual(self.store.target(mid)["stage"], "replied")
+
+    def test_opt_out_from_the_gatekeeper_suppresses_them_not_the_primary(self) -> None:
+        mid, ana, rui = self.deal()
+        r = make_draft(self.store, self.mail, self.cfg, mid, "Build nights", BODY.replace("Hi Ana", "Hi Rui"),
+                       now=TUE, home=self.home, to_role="gatekeeper")
+        self.mail.send_draft(r.draft_id, TUE + timedelta(minutes=30))
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(hours=1), home=self.home)
+        self.mail.receive(r.thread_id, "rui@example.org", TUE + timedelta(days=1), text="Remove me.")
+        sweep(self.store, self.mail, self.cfg, now=TUE + timedelta(days=1, hours=1), home=self.home)
+        iid = self.store.inbound(mid)[0]["id"]
+        self.assertTrue(triage.apply(self.store, iid, "opt_out", "remove me", TUE.date())["suppressed"])
+        self.assertEqual({x["address"] for x in self.store.supp}, {"rui@example.org"})
+
+    def test_contacts_cli_adds_changes_roles_sets_primary_and_removes(self) -> None:
+        mid, ana, rui = self.deal()
+        rc, out, _ = self.cli("contacts", str(mid), "add", "--name", "Marta Lopes", "--email", "Marta@Example.org",
+                              "--role", "technical", "--notes", "Director of IT")
+        self.assertEqual(rc, 0)
+        self.assertIn("technical       Marta Lopes <marta@example.org>  Director of IT", out)
+        marta = next(cid for cid, c in self.store.contacts.items() if c["name"] == "Marta Lopes")
+        self.assertEqual(self.store.contacts[marta]["org_id"], self.store.target(mid)["org_id"])
+        rc, out, _ = self.cli("contacts", str(mid), "add", "--name", "Marta again", "--email", "marta@example.org")
+        self.assertEqual(rc, 1, "the same address is the same contact, already on the deal")
+        self.assertEqual(self.cli("contacts", str(mid), "role", str(marta), "budget_owner")[0], 0)
+        self.assertEqual(self.store.links[(mid, marta)]["role"], "budget_owner")
+        self.assertEqual(self.cli("contacts", str(mid), "primary", str(marta))[0], 0)
+        self.assertEqual(self.store.target(mid)["contact_email"], "marta@example.org")
+        rc, out, _ = self.cli("contacts", str(mid), "remove", str(marta))
+        self.assertEqual(rc, 0)
+        self.assertNotIn("Marta", out)
+        self.assertEqual(self.store.target(mid)["contact_id"], ana)
+        self.assertIn(marta, self.store.contacts)
+        rc, _, err = self.cli("contacts", str(mid), "remove", str(marta))
+        self.assertEqual(rc, 1)
+        self.assertIn("not on this deal", err)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            cli.main(["contacts", str(mid), "role", str(ana), "ceo"], ctx=cli.Ctx(self.store, self.mail, self.cfg))
+        rc, out, _ = self.cli("contacts", str(mid))
+        self.assertIn("PRIMARY", out)
+        self.assertIn("gatekeeper", out)
+
+    def test_pipelines_show_the_primary_and_the_contact_count(self) -> None:
+        mid, ana, rui = self.deal()
+        rc, out, _ = self.cli("pipelines")
+        self.assertEqual(rc, 0)
+        self.assertIn(f"{mid}  researching Example Org (primary Ana Silva, 2 contacts)", out)
+
+
 class Seed(Base):
     def test_dry_run_writes_nothing_and_apply_is_idempotent(self) -> None:
         plan = seed.parse(TABLE)

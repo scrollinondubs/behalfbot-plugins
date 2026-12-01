@@ -5,8 +5,9 @@ For each target on an SDR pipeline:
   drafted  the draft is still in Gmail: wait. Gone, and the thread has a SENT
            message newer than the draft: the touch was sent, the next step is
            dated from the first touch. Gone with nothing sent: skipped, paused.
-  sent     any mail from the org (its domain, or the contact's own address when
-           the org has no domain of its own) after the first touch: replied,
+  sent     any mail from the org (its domain, or the addresses touches went to
+           and the primary's, when the org has no domain of its own) after the
+           first touch: replied,
            the clock stops. Otherwise a due email step is listed for drafting,
            a due manual step is recorded for the owner, and after the last
            step and its quiet days the target pauses.
@@ -36,10 +37,10 @@ def _from_ms(ms: int) -> datetime:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
 
 
-def from_org(sender: str, target: dict) -> bool:
+def from_org(sender: str, target: dict, wrote_to: set[str] | frozenset = frozenset()) -> bool:
     sender = (sender or "").lower()
     contact = (target.get("contact_email") or "").lower()
-    if contact and sender == contact:
+    if (contact and sender == contact) or sender in wrote_to:
         return True
     domain = (target.get("org_domain") or "").lower()
     if not domain or domain in FREEMAIL:
@@ -53,21 +54,23 @@ def replies(mailbox, target: dict, sent: list[dict]) -> list:
     if not sent:
         return []
     since = min(t["sent_at"] for t in sent)
+    wrote_to = {(t.get("to_address") or "").lower() for t in sent} - {""}
     seen, out = set(), []
 
     def take(messages):
         for m in messages:
             if m.id in seen or "SENT" in m.label_ids or "DRAFT" in m.label_ids:
                 continue
-            if m.internal_ms >= _ms(since) and from_org(m.sender, target):
+            if m.internal_ms >= _ms(since) and from_org(m.sender, target, wrote_to):
                 seen.add(m.id)
                 out.append(m)
 
     for tid in {t["thread_id"] for t in sent if t.get("thread_id")}:
         take(mailbox.thread(tid))
     domain = (target.get("org_domain") or "").lower()
+    people = sorted(wrote_to | ({target["contact_email"].lower()} if target.get("contact_email") else set()))
     who = f"from:@{domain}" if domain and domain not in FREEMAIL else (
-        f"from:{target['contact_email']}" if target.get("contact_email") else None)
+        " OR ".join(f"from:{a}" for a in people) if people else None)
     if who:
         after = (since - timedelta(days=1)).strftime("%Y/%m/%d")
         for tid in mailbox.search_threads(f"{who} after:{after}"):
