@@ -26,6 +26,8 @@ class MemoryStore:
         self.inbound_rows: dict[int, dict] = {}
         self.supp: list[dict] = []
         self.ledger: dict[int, dict] = {}
+        self.links: dict[tuple[int, int], dict] = {}  # crm_deal_contacts
+        self.tick = itertools.count(1)
         self.writes = 0
         self.fail: str | None = None
         self.clock: datetime | None = None  # what NOW() returns for new rows
@@ -122,7 +124,86 @@ class MemoryStore:
         self.members[mid] = {"id": mid, "list_id": list_id, "org_id": org_id, "contact_id": contact_id,
                              "stage": stage, "owner": owner, "next_step": next_step, "next_step_on": None,
                              "raw_source": raw_source}
+        self._sync_primary(mid)
         return mid
+
+    # contacts on a deal; _sync_primary is what the chassis 005 trigger does
+    def _sync_primary(self, mid):
+        cid = self.members[mid]["contact_id"]
+        for (m2, c2), d in self.links.items():
+            if m2 == mid:
+                d["is_primary"] = c2 == cid
+        if cid is not None and (mid, cid) not in self.links:
+            self.links[(mid, cid)] = {"role": "other", "notes": None, "is_primary": True, "order": next(self.tick)}
+
+    def _taken(self, mid, cid):
+        lid = self.members[mid]["list_id"]
+        return any(m["list_id"] == lid and m["contact_id"] == cid and m["id"] != mid for m in self.members.values())
+
+    def deal_contacts(self, member_id):
+        self._check("deal_contacts")
+        rows = [{"contact_id": cid, "name": self.contacts[cid]["name"], "email": self.contacts[cid]["email"], **d}
+                for (mid, cid), d in self.links.items() if mid == member_id]
+        return [{k: v for k, v in r.items() if k != "order"}
+                for r in sorted(rows, key=lambda r: (not r["is_primary"], r["order"]))]
+
+    def deal_contact_counts(self, list_id):
+        out = {}
+        for (mid, _), _d in self.links.items():
+            if self.members[mid]["list_id"] == list_id:
+                out[mid] = out.get(mid, 0) + 1
+        return out
+
+    def contact(self, contact_id):
+        return self.contacts.get(contact_id)
+
+    def add_deal_contact(self, member_id, contact_id, role, notes):
+        if (member_id, contact_id) in self.links:
+            return False
+        self._w()
+        self.links[(member_id, contact_id)] = {"role": role, "notes": notes, "is_primary": False,
+                                               "order": next(self.tick)}
+        if self.members[member_id]["contact_id"] is None and not self._taken(member_id, contact_id):
+            self.members[member_id]["contact_id"] = contact_id
+            self._sync_primary(member_id)
+        return True
+
+    def set_deal_role(self, member_id, contact_id, role, notes=None):
+        d = self.links.get((member_id, contact_id))
+        if d is None:
+            return False
+        self._w()
+        d["role"] = role
+        if notes is not None:
+            d["notes"] = notes
+        return True
+
+    def set_primary(self, member_id, contact_id):
+        from sdr_outreach.contacts import ContactError
+        if (member_id, contact_id) not in self.links:
+            return False
+        if self._taken(member_id, contact_id):
+            raise ContactError("that contact is already the primary of another deal on this list")
+        self._w()
+        self.members[member_id]["contact_id"] = contact_id
+        self._sync_primary(member_id)
+        return True
+
+    def remove_deal_contact(self, member_id, contact_id):
+        from sdr_outreach.contacts import ContactError
+        if (member_id, contact_id) not in self.links:
+            return False
+        m = self.members[member_id]
+        if m["contact_id"] == contact_id:
+            rest = [cid for (mid, cid), d in sorted(self.links.items(), key=lambda kv: kv[1]["order"])
+                    if mid == member_id and cid != contact_id and not self._taken(member_id, cid)]
+            if not rest and m["org_id"] is None:
+                raise ContactError("this deal has no organisation, so it needs a contact; add another first")
+            m["contact_id"] = rest[0] if rest else None
+            self._sync_primary(member_id)
+        self._w()
+        del self.links[(member_id, contact_id)]
+        return True
 
     def target(self, member_id):
         self._check("target")

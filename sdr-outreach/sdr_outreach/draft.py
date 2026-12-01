@@ -5,6 +5,11 @@ What gets drafted is decided here, not by the caller: step 0 for a target at
 researching with a brief, or the next email step for a target at sent whose
 step is due and who has not written back. A reply on record after the last
 touch went out means no follow-up, whatever the clock says.
+
+Who it goes to is one of the deal's contacts (contacts.recipient): the caller
+can name a contact or a role, and every rail then runs against that person's
+address. A follow-up threads onto the earlier touches to the same address;
+one to someone new starts its own thread.
 """
 from __future__ import annotations
 
@@ -14,6 +19,7 @@ from datetime import date, datetime, timezone
 
 from . import machine
 from .config import Config
+from .contacts import ContactError, recipient
 from .gate import UNVERIFIED, Brief, gate, rails
 from .sequence import Sequence, load as load_sequence
 
@@ -29,6 +35,7 @@ class Result:
     problems: list[str] = field(default_factory=list)
     draft_id: str | None = None
     thread_id: str | None = None
+    to: str | None = None
 
 
 def brief_for(store, target: dict) -> Brief:
@@ -72,7 +79,8 @@ def digest(to: str, subject: str, body: str) -> str:
 
 
 def make_draft(store, mailbox, cfg: Config, member_id: int, subject: str, body: str,
-               now: datetime | None = None, home=None, sequences_dir=None) -> Result:
+               now: datetime | None = None, home=None, sequences_dir=None, contact_id: int | None = None,
+               to_role: str | None = None) -> Result:
     now = now or datetime.now(timezone.utc)
     target = store.target(member_id)
     if target is None:
@@ -80,6 +88,14 @@ def make_draft(store, mailbox, cfg: Config, member_id: int, subject: str, body: 
     seq = load_sequence(target.get("sequence") or cfg.sequence, sequences_dir)
     today = now.astimezone(cfg.window.tz).date() if cfg.window else now.date()
     step = next_step(store, target, seq, today)
+    try:
+        who = recipient(store, member_id, contact_id, to_role, store.touches(member_id))
+    except ContactError as e:
+        raise DraftRefused(str(e)) from None
+    if who is not None:
+        target = {**target, "contact_id": who["contact_id"], "contact_name": who["name"], "contact_email": who["email"]}
+    elif contact_id is not None or to_role:
+        raise DraftRefused("this deal has no contacts yet")
     to = (target.get("contact_email") or "").strip().lower()
     brief = brief_for(store, target)
 
@@ -91,7 +107,7 @@ def make_draft(store, mailbox, cfg: Config, member_id: int, subject: str, body: 
         problems.append(f"the address is {status}; verify it before drafting")
     problems += gate(subject, body, brief, cfg)
     if problems:
-        return Result("held", step, problems)
+        return Result("held", step, problems, to=to or None)
 
     touches = store.touches(member_id)
     existing = next((t for t in touches if t["step"] == step), None)
@@ -106,7 +122,8 @@ def make_draft(store, mailbox, cfg: Config, member_id: int, subject: str, body: 
         if touch_id is None:
             return Result("held", step, [f"step {step} is being drafted elsewhere"])
 
-    sent = [t for t in touches if t["kind"] == "email" and t["state"] == "sent"]
+    sent = [t for t in touches if t["kind"] == "email" and t["state"] == "sent"
+            and (t.get("to_address") or "").lower() == to]
     thread_id = sent[0]["thread_id"] if sent else None
     in_reply_to = max(sent, key=lambda t: t["sent_at"]).get("rfc822_id") if sent else None
     try:
@@ -119,4 +136,4 @@ def make_draft(store, mailbox, cfg: Config, member_id: int, subject: str, body: 
     event = "brief" if step == 0 else "due"
     who = cfg.principal_name or "the principal"
     store.set_stage(member_id, machine.move(target["stage"], event), f"{who} reviews draft {step + 1} in Gmail", today)
-    return Result("drafted", step, [], got["draft_id"], got.get("thread_id"))
+    return Result("drafted", step, [], got["draft_id"], got.get("thread_id"), to)

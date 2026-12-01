@@ -1,5 +1,5 @@
-"""Postgres access for the plugin: the chassis crm_* tables (004_crm_pipeline.sql)
-and this plugin's sdr_* tables (db/migrations/001_sdr.sql).
+"""Postgres access for the plugin: the chassis crm_* tables (004_crm_pipeline.sql,
+005_crm_deal_contacts.sql) and this plugin's sdr_* tables (db/migrations/001_sdr.sql).
 
 PgStore is the only class here that talks SQL. Everything else takes a store
 argument, so the tests drive the same logic through an in-memory store with
@@ -177,6 +177,89 @@ class PgStore:
     def set_stage(self, member_id: int, stage: str, next_step: str | None, next_step_on: date | None) -> bool:
         return self._exec("UPDATE crm_memberships SET stage = %s, next_step = %s, next_step_on = %s, "
                           "updated_at = NOW() WHERE id = %s", (stage, next_step, next_step_on, member_id)) > 0
+
+    # contacts on a deal (chassis crm_deal_contacts). crm_memberships.contact_id
+    # mirrors the primary; a chassis trigger moves the flag when it changes.
+
+    def deal_contacts(self, member_id: int) -> list[dict]:
+        return self._all("SELECT d.contact_id, c.name, c.email, d.role, d.is_primary, d.notes FROM crm_deal_contacts d "
+                         "JOIN crm_contacts c ON c.id = d.contact_id WHERE d.membership_id = %s "
+                         "ORDER BY d.is_primary DESC, d.created_at, d.contact_id", (member_id,))
+
+    def deal_contact_counts(self, list_id: int) -> dict[int, int]:
+        rows = self._all("SELECT d.membership_id, count(*) AS n FROM crm_deal_contacts d "
+                         "JOIN crm_memberships m ON m.id = d.membership_id WHERE m.list_id = %s "
+                         "GROUP BY d.membership_id", (list_id,))
+        return {int(r["membership_id"]): int(r["n"]) for r in rows}
+
+    def contact(self, contact_id: int) -> dict | None:
+        return self._one("SELECT id, name, email, org_id FROM crm_contacts WHERE id = %s", (contact_id,))
+
+    def add_deal_contact(self, member_id: int, contact_id: int, role: str, notes: str | None) -> bool:
+        """False when the contact is already on the deal. The first contact on a
+        deal with no primary becomes its primary."""
+        def go(cur):
+            cur.execute("INSERT INTO crm_deal_contacts (membership_id, contact_id, role, notes) VALUES (%s, %s, %s, %s) "
+                        "ON CONFLICT (membership_id, contact_id) DO NOTHING", (member_id, contact_id, role, notes))
+            if cur.rowcount == 0:
+                return False
+            cur.execute("UPDATE crm_memberships m SET contact_id = %s, updated_at = NOW() WHERE m.id = %s "
+                        "AND m.contact_id IS NULL AND NOT EXISTS (SELECT 1 FROM crm_memberships x "
+                        "WHERE x.list_id = m.list_id AND x.contact_id = %s)", (contact_id, member_id, contact_id))
+            return True
+        return self._run(go)
+
+    def set_deal_role(self, member_id: int, contact_id: int, role: str, notes: str | None = None) -> bool:
+        if notes is None:
+            return self._exec("UPDATE crm_deal_contacts SET role = %s WHERE membership_id = %s AND contact_id = %s",
+                              (role, member_id, contact_id)) > 0
+        return self._exec("UPDATE crm_deal_contacts SET role = %s, notes = %s WHERE membership_id = %s "
+                          "AND contact_id = %s", (role, notes, member_id, contact_id)) > 0
+
+    def set_primary(self, member_id: int, contact_id: int) -> bool:
+        """False when the contact is not on the deal."""
+        from .contacts import ContactError
+
+        def go(cur):
+            cur.execute("SELECT m.list_id FROM crm_memberships m JOIN crm_deal_contacts d ON d.membership_id = m.id "
+                        "AND d.contact_id = %s WHERE m.id = %s", (contact_id, member_id))
+            row = cur.fetchone()
+            if row is None:
+                return False
+            cur.execute("SELECT 1 FROM crm_memberships WHERE list_id = %s AND contact_id = %s AND id <> %s",
+                        (row["list_id"], contact_id, member_id))
+            if cur.fetchone():
+                raise ContactError("that contact is already the primary of another deal on this list")
+            cur.execute("UPDATE crm_memberships SET contact_id = %s, updated_at = NOW() WHERE id = %s",
+                        (contact_id, member_id))
+            return True
+        return self._run(go)
+
+    def remove_deal_contact(self, member_id: int, contact_id: int) -> bool:
+        """Takes the contact off the deal, never out of the CRM. Removing the
+        primary hands it to the next contact; a deal with no organisation keeps one."""
+        from .contacts import ContactError
+
+        def go(cur):
+            cur.execute("SELECT m.org_id, m.contact_id, m.list_id FROM crm_memberships m JOIN crm_deal_contacts d "
+                        "ON d.membership_id = m.id AND d.contact_id = %s WHERE m.id = %s", (contact_id, member_id))
+            row = cur.fetchone()
+            if row is None:
+                return False
+            if row["contact_id"] == contact_id:
+                cur.execute("SELECT d.contact_id FROM crm_deal_contacts d WHERE d.membership_id = %s "
+                            "AND d.contact_id <> %s AND NOT EXISTS (SELECT 1 FROM crm_memberships x "
+                            "WHERE x.list_id = %s AND x.contact_id = d.contact_id) "
+                            "ORDER BY d.created_at, d.contact_id LIMIT 1", (member_id, contact_id, row["list_id"]))
+                nxt = cur.fetchone()
+                if nxt is None and row["org_id"] is None:
+                    raise ContactError("this deal has no organisation, so it needs a contact; add another first")
+                cur.execute("UPDATE crm_memberships SET contact_id = %s, updated_at = NOW() WHERE id = %s",
+                            (nxt["contact_id"] if nxt else None, member_id))
+            cur.execute("DELETE FROM crm_deal_contacts WHERE membership_id = %s AND contact_id = %s",
+                        (member_id, contact_id))
+            return True
+        return self._run(go)
 
     def contacts_at_org(self, org_id: int) -> list[dict]:
         return self._all("SELECT id, name, email FROM crm_contacts WHERE org_id = %s ORDER BY updated_at DESC LIMIT 20",

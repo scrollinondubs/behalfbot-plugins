@@ -1,7 +1,8 @@
 """The free-source waterfall for one target, and the brief it feeds.
 
 research() reads, in order, and records which sources it ran:
-  crm           the target, contacts at the org, earlier touches, warm paths
+  crm           the target, the deal's contacts and their roles, contacts at
+                the org, earlier touches, warm paths
   second_brain  the install's notes, searched for the org name
   mailbox       how many earlier threads exist with the org's domain (counts only)
   web           the org's own home page, fenced; only with web=True
@@ -84,6 +85,8 @@ def research(store, mailbox, member_id: int, web: bool = False, search_notes=_se
     checked = []
 
     out["crm"] = {
+        "deal_contacts": [{k: c.get(k) for k in ("contact_id", "name", "email", "role", "is_primary", "notes")}
+                          for c in store.deal_contacts(member_id)],
         "contacts_at_org": store.contacts_at_org(target["org_id"]) if target.get("org_id") else [],
         "warm_paths": store.warm_paths(target.get("org_id"), org) if org else [],
         "touches": [{k: t.get(k) for k in ("step", "kind", "state", "sent_at")} for t in store.touches(member_id)],

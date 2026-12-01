@@ -11,8 +11,9 @@ consent) is a separate, later spec; `mode` accepts only `b2b`.
 
 ## What it needs
 
-- Chassis with `chassis/db/migrations/004_crm_pipeline.sql` applied (organisations,
-  pipeline stages on CRM lists, `crm_suppressions`).
+- Chassis with `chassis/db/migrations/004_crm_pipeline.sql` and
+  `005_crm_deal_contacts.sql` applied (organisations, pipeline stages on CRM
+  lists, `crm_suppressions`, and several contacts per deal with a role each).
 - This plugin's tables: `db/migrations/001_sdr.sql`.
 - The chassis gmail-monitor OAuth client (`GMAIL_MONITOR_*`), the assistant's
   mailbox. No new Google grant.
@@ -68,13 +69,37 @@ sdr pipelines                                        # member ids, stages, next 
 sdr research 42 --web                                # free sources, then the org's home page
 sdr brief 42 --facts facts.json                      # the sourced brief
 sdr enrich 42 find_email --full-name "Ana Silva"     # only for a gap, capped
+sdr contacts 42                                      # the deal's contacts and their roles
+sdr contacts 42 add --name "Rui Costa" --email rui@example.org --role gatekeeper
+sdr contacts 42 role 7 decision_maker                # change a role (contact id 7)
+sdr contacts 42 primary 7                            # who drafts go to by default
+sdr contacts 42 remove 7                             # off the deal, still in the CRM
 sdr draft 42 --subject "..." --body body.txt         # one gated Gmail draft (fresh session)
+sdr draft 42 --to-role technical --subject "..." --body body.txt   # or --contact 7
 sdr ratify "Bizdev 2026"                             # after approving the first draft's style
 sdr status                                           # the rails right now
 sdr owed                                             # replies waiting on the principal
 ```
 
 `skills/sdr-outreach/SKILL.md` is the agent-facing version.
+
+## Several people on one deal
+
+A target is a deal with one organisation, and closing it can take several
+people: the gatekeeper, the department head, IT, the accountant. Each contact
+on a deal has a role in that deal (`champion`, `decision_maker`,
+`budget_owner`, `technical`, `gatekeeper`, `finance`, `legal`, `user`,
+`other`) and notes, kept in the chassis `crm_deal_contacts`. One is the
+primary. `research` and `brief` list them all; `sdr pipelines` shows the
+primary and the count; the CRM tab's deal page and `sdr contacts` edit them.
+
+`sdr draft` writes to the primary unless given `--to-role` (exactly one
+contact must hold that role) or `--contact`. A follow-up goes to whoever got
+the earlier touch, in the same thread; a touch to someone new starts its own
+thread. Every rail runs against the address actually used, so a suppressed
+gatekeeper holds only drafts to the gatekeeper. A reply from anyone written to
+on the deal stops the clock, and an opt-out suppresses the sender and the
+address that thread went to.
 
 ## The target state machine
 
@@ -101,7 +126,7 @@ All of these hold a draft; any of them that cannot be read also holds it.
 | Kill switch: `scheduled-tasks/halt.json` (`enabled`, `auto_lift_after`), read like the dispatcher; unreadable counts as on | `sdr_outreach/flags.py` |
 | Do-not-contact: address or whole domain | chassis `crm_suppressions` |
 | First touches per day, touches per org per 7 days, drafting window | `caps` |
-| Recipient must be the target's contact address in the CRM; an address enrichment marked unverified or guessed is held | `gate.py`, `draft.py` |
+| Recipient must be one of the deal's contacts in the CRM; an address enrichment marked unverified or guessed is held | `gate.py`, `draft.py` |
 | Targets owned by anyone but `drafter_owner` get no draft | `gate.py` |
 | One proof-of-concept draft per pipeline until `sdr ratify` | `sdr_pipelines.style_ratified` |
 | A session that read a reply, a web page or enrichment results cannot draft | `taint.py` |
