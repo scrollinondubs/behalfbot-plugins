@@ -1240,7 +1240,7 @@ class RunnerTest(unittest.TestCase):
     def test_manifest_declares_the_run_fos_trigger_and_skill(self):
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
         (trigger,) = manifest["contracts"]["triggers"]
-        self.assertEqual(manifest["contracts"]["skills"], ["run-fos"])
+        self.assertEqual(manifest["contracts"]["skills"], ["run-fos", "fos-query"])
         self.assertTrue((PLUGIN_DIR / "skills" / "run-fos" / "SKILL.md").is_file())
         self.assertTrue(os.access(RUN_FOS, os.X_OK))
         self.assertTrue(trigger["handler"].endswith("/vcl-runner/triggers/run-fos.sh"))
