@@ -292,18 +292,58 @@ run `pip install 'pypdf==6.21.4'` for the account that runs the heartbeat.
 Without it an import with marks posts `import failed: pypdf not installed`;
 every other job is unaffected.
 
+## Reading FounderOS back (`fos`)
+
+The pipe above goes one way: the Hub sends work, the runner sends answers. The
+`fos` command goes the other way, read only: the owner's BehalfBot reads what
+FounderOS found, to use it for content, CRM and product work. It uses the same
+agent key, and the Hub takes the founder from the key, so it can only read the
+owner's own ventures. The fos-query skill tells the agent when to use it.
+
+```
+fos ventures
+fos pains    --venture selkie --q "calendar" --limit 20     # PAIN notes; --label all for every label
+fos threads  --venture selkie                               # without the raw posts
+fos analysis --thread <id>                                  # the latest finished analysis
+fos ideas    --venture selkie --status idea
+fos export   --venture selkie     # data/fos/selkie-<date>.json.gz, fos-export/v1
+```
+
+`--venture` takes an id, slug or name and can be left out when the owner has
+one. Every command takes `--json`. Lists give 200 rows a page at most and print
+the command for the next page.
+
+The Hub routes are `GET /api/founder-os/agent/read/ventures`,
+`/ventures/:id/pains`, `/ventures/:id/threads`, `/ventures/:id/ideas`,
+`/ventures/:id/export` and `/threads/:id/analysis`. The export is one gzipped
+fos-export/v1 JSON file (venture, audiences, pains, threads without raw posts,
+analyses, ideas), and the Hub serves the same file for an hour.
+
+Each key may make 60 reads a minute, 2,000 a day, and read 100,000 rows a day.
+Past a limit the Hub answers 429 with Retry-After, and `fos` exits 3 with the
+wait and the day's usage in the message. It never retries by itself.
+
+`fos` reads `FOUNDER_OS_AGENT_KEY` from its environment, else from the
+install's `.env.baked` or `.env` (the files the dispatcher sources), and only
+those two names. It sends the key only to the configured Hub, follows no
+redirects, and never prints it.
+
 ## Layout
 
 ```
 bin/vcl-runner                    CLI: setup, tick
+bin/fos                           CLI: read the owner's FounderOS findings (read only)
+vcl_runner/fos.py                 the fos command: key lookup, Hub read client, output
 vcl_runner/                       claim Hub jobs, run them through claude -p (or rmapi), post results
 vcl_runner/annotations.py         read highlights and handwriting off a reMarkable document (tablet_pull), and an import's chapters
 scripts/gather-vcl-runner.sh      the heartbeat gate (JSON on stdout, work done here)
 triggers/run-fos.sh               "run fos": the same tick now, one line for the owner
 skills/run-fos/SKILL.md           tells the owner's session when and how to run it
+skills/fos-query/SKILL.md         tells the agent when and how to read FounderOS with fos
 scheduled-tasks/                  the heartbeat's prompt template
 tests/test_vcl_runner.py          offline suite: fake Hub on 127.0.0.1, fake claude and rmapi
 tests/rm_fixtures.py              a synthetic .rmdoc written with rmscene's own writer
+tests/test_fos.py                 offline suite for fos: fake read routes on 127.0.0.1
 ```
 
 Run the tests with `python3 vcl-runner/tests/test_vcl_runner.py`. The tests
